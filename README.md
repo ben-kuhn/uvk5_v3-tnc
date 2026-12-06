@@ -2,9 +2,8 @@
 
 A TNC-only firmware for the **Quansheng UV-K5 V3** and **UV-K1** (PY32F071).
 It turns the radio into a 1200 baud Bell 202 packet modem on the tuned VFO and
-speaks **KISS over the radio's USB-C port**, so any KISS host — Dire Wolf,
-Pat/tncd, BPQ, APRSdroid — can use it. The AX.25 link layer (window, PACLEN,
-retries) stays in the host; the radio is the modem.
+speaks **KISS over the radio's USB-C port**, so any KISS host can use it. 
+The AX.25 link layer stays in the host; the radio is the modem.
 
 Flashing custom firmware is at your own risk.
 
@@ -15,8 +14,8 @@ Flashing custom firmware is at your own risk.
   firmware for RAM.
 - **Any window works.** An 8-slot, 330-byte frame pool is shared by RX and TX,
   which holds a full mod-8 window (seven I-frames plus the RR) whatever
-  `MAXFRAME` the other end uses. You are not limited to the local BBS.
-- **10 KB attachments verified both ways** over RF against a stock Winlink BBS
+  `MAXFRAME` the other end uses.
+- **10 KB file transfers verified both ways** over RF against a BPQ BBS running Direwolf
   (`MAXFRAME=3`, PACLEN 128), byte-for-byte.
 - One keyup carries the queued frames; TXDELAY, p-persistence, slottime and
   TXTAIL are honoured, and the TX level is locked to the calibrated deviation.
