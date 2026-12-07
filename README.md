@@ -41,6 +41,15 @@ This firmware is for the **V3** (`PY32F071`) and the UV-K1. It does **not** run
 on the V1/V2 UV-K5 (`DP32G030` / `PY32F030`). Check the marking inside the
 battery compartment if you are unsure.
 
+## HTs, Rubber Duck Antennas, and Ground Planes
+A rubber duck antenna is only half of an antenna system.  The other half is the handheld transceiver, the operator touching it, and anything plugged into it—including the USB cable. When running packet at high transmit power or if the USB cable close to the radio, RF currents easily couple onto the shield and pull the computer into that ground plane, which often triggers USB disconnects and drops your packet session. To keep links stable, the following options can help:
+- Use an external antenna
+- If possible, use low power
+- Keep the USB cable short
+- Use a well-shielded cable
+- Add a common-mode choke by winding the cable through toroids
+- Use a USB isolator
+
 ## Install
 
 ### 1. Download
