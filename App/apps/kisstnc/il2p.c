@@ -272,43 +272,62 @@ uint16_t il2p_encode(const uint8_t *f, uint16_t n, uint8_t max_fec,
     const uint8_t *payload;
     uint16_t plen, info_off = 0;
     uint8_t type = 0, ui = 0, pcode = 0, ctl = 0;
+    bool type1 = false;
 
-    if(n < 15u || n > IL2P_MAX_PAYLOAD) return 0;
+    /* Type 1 carries the 15/16-byte AX.25 header in the IL2P header, so its
+     * input can be up to IL2P_MAX_PAYLOAD + 16 bytes. Anything not
+     * representable as type 1 (including SABME, unknown PIDs, and short
+     * type-0 payloads such as Winlink's B2 terminator) falls back to type 0.
+     * Only a type-0 frame itself over IL2P_MAX_PAYLOAD is rejected. */
+    if(n > IL2P_MAX_PAYLOAD + 16u) return 0;
     memset(hdr, 0, sizeof hdr);
 
     /* Type 1: two addresses, modulo 8, a translatable control and PID. */
-    if(!(f[6] & 1u) && (f[13] & 1u) && six(f, hdr) && six(f + 7, hdr + 6)){
+    if(n >= 15u && !(f[6] & 1u) && (f[13] & 1u) &&
+       six(f, hdr) && six(f + 7, hdr + 6)){
         uint8_t c = f[14];
         uint8_t dc = (uint8_t)((f[6] >> 7) & 1u);
         hdr[12] = (uint8_t)((((f[6] >> 1) & 0x0Fu) << 4) | ((f[13] >> 1) & 0x0Fu));
         if((c & 1u) == 0){                      /* I frame */
             int pc = (n >= 16u) ? pid_code(f[15]) : -1;
-            if(pc < 0) return 0;
-            pcode = (uint8_t)pc;
-            ctl = (uint8_t)((((c >> 4) & 1u) << 6) | (((c >> 5) & 7u) << 3) | ((c >> 1) & 7u));
-            info_off = 16;
+            if(pc >= 0){
+                pcode = (uint8_t)pc;
+                ctl = (uint8_t)((((c >> 4) & 1u) << 6) | (((c >> 5) & 7u) << 3) | ((c >> 1) & 7u));
+                info_off = 16;
+                type1 = true;
+            }
         } else if((c & 3u) == 1u){              /* S frame */
             pcode = 0;
             ctl = (uint8_t)((((c >> 4) & 1u) << 6) | (((c >> 5) & 7u) << 3) |
                             (dc << 2) | ((c >> 2) & 3u));
             info_off = 15;
+            type1 = true;
         } else {                                /* U frame */
             uint8_t m = (uint8_t)(c & 0xEFu), op = 0xFFu;
             for(uint8_t i = 0; i < 8u; i++) if(u_ctl[i] == m){ op = i; break; }
-            if(op == 0xFFu) return 0;           /* SABME etc.: use type 0 */
-            ui = (uint8_t)(m == 0x03u);
-            if(ui){
-                int pc = (n >= 16u) ? pid_code(f[15]) : -1;
-                if(pc < 0) return 0;
-                pcode = (uint8_t)pc;
-                info_off = 16;
-            } else {
-                pcode = 1;
-                info_off = 15;
+            if(op != 0xFFu){
+                ui = (uint8_t)(m == 0x03u);
+                if(ui){
+                    int pc = (n >= 16u) ? pid_code(f[15]) : -1;
+                    if(pc >= 0){
+                        pcode = (uint8_t)pc;
+                        info_off = 16;
+                        type1 = true;
+                    }
+                } else {
+                    pcode = 1;
+                    info_off = 15;
+                    type1 = true;
+                }
+                if(type1)
+                    ctl = (uint8_t)((((c >> 4) & 1u) << 6) | (op << 3) | (dc << 2));
             }
-            ctl = (uint8_t)((((c >> 4) & 1u) << 6) | (op << 3) | (dc << 2));
         }
-        if(n - info_off > IL2P_MAX_PAYLOAD) return 0;
+        if(type1 && n - info_off > IL2P_MAX_PAYLOAD)
+            type1 = false;
+    }
+
+    if(type1){
         type = 1;
         payload = f + info_off;
         plen = (uint16_t)(n - info_off);
@@ -316,6 +335,8 @@ uint16_t il2p_encode(const uint8_t *f, uint16_t n, uint8_t max_fec,
         hset(hdr, 6, 4, 4, pcode);
         hset(hdr, 6, 11, 7, ctl);
     } else {
+        if(n > IL2P_MAX_PAYLOAD) return 0;
+        memset(hdr, 0, sizeof hdr);
         payload = f;
         plen = n;
     }

@@ -63,6 +63,15 @@ void PY25Q16_WriteBufferPhysical(uint32_t Address, const void *pBuffer, uint32_t
  * is also called before multiboot reuses the cache storage as a RAM overlay. */
 void PY25Q16_InvalidateCache(void);
 
+#ifdef ENABLE_KISSTNC
+/* Temporarily lend the 4 KiB sector cache to the KISS TNC for its three
+ * slicer frame buffers. No flash write may run until
+ * PY25Q16_ReleaseSectorCache(); the driver faults (reset) if one is attempted.
+ * The size is written to *Size. */
+uint8_t *PY25Q16_BorrowSectorCache(uint32_t *Size);
+void PY25Q16_ReleaseSectorCache(void);
+#endif
+
 #ifdef ENABLE_FEAT_F4HWN_OVERLAY_APPS
 /* The 4 KiB sector cache, reused as the overlay-app execution workspace. */
 uint8_t *PY25Q16_OverlayBuffer(void);

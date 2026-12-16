@@ -28,9 +28,11 @@
 #define IL2P_HDR_PARITY  2
 #define IL2P_HDR_CODE    (IL2P_HDR_LEN + IL2P_HDR_PARITY)
 #define IL2P_MAX_PAYLOAD 1023
-/* Enough for one of our KISS frames (<= 328 bytes) in a type 0 header:
- * 3 sync + 15 header + 328 payload + 2*16 parity. */
-#define IL2P_MAX_ENCODED 384
+/* Worst-case max-FEC frame for a 1023-byte payload:
+ * 3 sync + 15 header + 1023 payload + 5 blocks * 16 parity = 1121 bytes.
+ * 1124 leaves 3 bytes of slack and equals the TNC frame buffer size so the
+ * two share one workspace buffer. */
+#define IL2P_MAX_ENCODED 1124
 
 /* Encode an AX.25 frame (addresses..info, no FCS) into IL2P bytes including
  * the sync word.  max_fec: 1 = 16 parity symbols per block (Dire Wolf's

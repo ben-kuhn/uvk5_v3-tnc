@@ -88,12 +88,21 @@
 
 typedef struct
 {
-    uint8_t *buf;
-    const uint32_t size;
+    uint8_t * volatile buf;
+    volatile uint32_t size;
     volatile uint32_t *write_pointer;
+    /* When non-NULL, the OUT endpoint stops re-arming while fewer than one
+     * staging packet of space is free; the consumer advances this index and
+     * calls cdc_acm_rx_resume(). NULL keeps the legacy always-rearm behavior. */
+    volatile uint16_t *read_pointer;
 } cdc_acm_rx_buf_t;
 
 void cdc_acm_init(cdc_acm_rx_buf_t rx_buf);
+void cdc_acm_set_rx_buffer(uint8_t *buf, uint32_t size);
+uint8_t *cdc_acm_get_rx_buffer(void);
+uint32_t cdc_acm_get_rx_buffer_size(void);
+void cdc_acm_set_rx_flow_control(volatile uint16_t *read_pointer);
+void cdc_acm_rx_resume(void);
 void cdc_acm_data_send_with_dtr(const uint8_t *buf, uint32_t size);
 void cdc_acm_data_send_with_dtr_async(const uint8_t *buf, uint32_t size);
 

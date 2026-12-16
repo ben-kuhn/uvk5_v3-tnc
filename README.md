@@ -13,11 +13,27 @@ Flashing custom firmware is at your own risk.
 - **The TNC is built into the firmware** (`F+7`), not a 4 KiB overlay app, so
   it can hold complete AX.25 frames and a whole window without fighting the
   firmware for RAM.
-- **Any window works.** An 8-slot, 330-byte frame pool is shared by RX and TX,
-  which holds a full mod-8 window (seven I-frames plus the RR) whatever
-  `MAXFRAME` the other end uses. You are not limited to the local BBS.
-- **10 KB attachments verified both ways** over RF against a stock Winlink BBS
-  (`MAXFRAME=3`, PACLEN 128), byte-for-byte.
+- **Any window works.** A 2-slot, 1,124-byte frame pool is shared by RX and TX.
+  A mod-8 window and larger AX.25 v2.2 windows stream through the slots as
+  they free, up to a 63-frame `EMAXFRAME`. You are not limited to the local
+  BBS.
+- **1 KiB AX.25 frames.** The 4 KiB external-flash sector cache is borrowed as
+  the three slicer frame buffers while the TNC runs; on exit it is returned
+  and invalidated, so settings and channel writes re-read their sector instead
+  of trusting packet bytes. The USB ring stays at 1 KiB.
+- **USB CDC backpressure.** The 1 KiB USB receive ring stops re-arming the CDC
+  OUT endpoint when it lacks room for another USB packet and resumes as the
+  TNC drains, so a host streaming frames waits on the USB link instead of
+  overwriting unread bytes.
+- **IL2P up to its protocol limit.** Type 1 frames carry up to 1,023 bytes of
+  information (two addresses, modulo-8); type 0 carries a whole AX.25 frame up
+  to 1,023 bytes. A 1,024-byte information field is one byte beyond IL2P's
+  10-bit payload length and is not representable.
+- **10 KB attachment smoke test** both ways over RF against a stock Winlink BBS
+  (`MAXFRAME=3`, PACLEN 128), byte-for-byte. The host test suite also covers
+  63-frame gapped bursts, a continuous keyed 7-frame window burst,
+  SABME/XID/SREJ/modulo-128 pass-through, IL2P type-0 fallback and mid-burst
+  encode-failure recovery, and a 1 KiB AX.25 frame with ten addresses.
 - One keyup carries the queued frames; TXDELAY, p-persistence, slottime and
   TXTAIL are honoured, and the TX level is locked to the calibrated deviation.
 - The radio still works as a radio: FM voice, VFO and memories, band presets,
@@ -33,8 +49,8 @@ Not included: the upstream editions and their presets, overlay apps,
 Multiboot/Multiconfig, broadcast FM, the spectrum analyzer, VOX, Full Watch,
 K5Viewer, the RF Log, QR codes, the Audio Scope, and the scan extras. They were
 removed to pay for the modem's RAM and because they do not serve a packet
-station. The image is 77,976 bytes; RAM use is about 10.75 KiB of the 16 KiB,
-leaving roughly 5.25 KiB free.
+station. The image is about 81 KiB; RAM use is about 11.9 KiB of the 16 KiB,
+leaving roughly 4.2 KiB free.
 
 ## Hardware
 
@@ -83,7 +99,10 @@ frame over USB (no RF), `3` RX-only, `EXIT` quits.
 
 Point your KISS host at the radio's USB serial port (for example
 `/dev/ttyACM0`). The port is a USB CDC link; the modem runs 1200 baud on the
-air. Set the host's window and PACLEN normally — the TNC holds a full window.
+air. AX.25 v2.2 connected-mode signaling (SABME, XID, SREJ, modulo 128) is
+handled by the host and passes through unchanged. Windows up to 63 frames are
+supported. PACLEN up to 1024 bytes with the full ten-address path is supported;
+a larger negotiated PACLEN is dropped because the frame buffer is 1,124 bytes.
 
 ## Programming with CHIRP
 

@@ -21,6 +21,10 @@
 #ifdef ENABLE_FEAT_F4HWN_K5VIEWER
 #include "driver/keyboard.h"
 #endif
+#if defined(ENABLE_KISSTNC)
+#include "scheduler.h"
+extern volatile uint16_t VCP_ReadIndex;   /* app/uart.c: command parser read index */
+#endif
 
 uint8_t VCP_RxBuf[VCP_RX_BUF_SIZE];
 volatile uint32_t VCP_RxBufPointer = 0;
@@ -35,12 +39,93 @@ void VCP_Init()
         .buf = VCP_RxBuf,
         .size = sizeof(VCP_RxBuf),
         .write_pointer = &VCP_RxBufPointer,
+        .read_pointer = NULL,
     };
     cdc_acm_init(rx_buf);
 
     NVIC_SetPriority(USBD_IRQn, 3);
     NVIC_EnableIRQ(USBD_IRQn);
 }
+
+/* The ring size must be a power of two and fit the TNC's uint16_t mask. */
+bool VCP_SetRxBuffer(uint8_t *buf, uint32_t size)
+{
+    if (!buf || size < 2u || size > 0x10000u || (size & (size - 1u)))
+        return false;
+    cdc_acm_set_rx_buffer(buf, size);
+    return true;
+}
+
+uint8_t *VCP_RxData(void)
+{
+    return cdc_acm_get_rx_buffer();
+}
+
+uint32_t VCP_RxSize(void)
+{
+    return cdc_acm_get_rx_buffer_size();
+}
+
+uint16_t VCP_RxMask(void)
+{
+    return (uint16_t)(VCP_RxSize() - 1u);
+}
+
+void VCP_SetRxFlowControl(volatile uint16_t *read_pointer)
+{
+    cdc_acm_set_rx_flow_control(read_pointer);
+}
+
+void VCP_RxResume(void)
+{
+    cdc_acm_rx_resume();
+}
+
+#if defined(ENABLE_KISSTNC)
+static volatile bool     vcp_quarantining;
+static volatile uint32_t vcp_quarantine_until;
+
+/* Drop host bytes for a short interval after the TNC exits: the host may
+ * still be streaming KISS frames that would otherwise reach the command
+ * parser. ms == 0 cancels an earlier quarantine (entering the TNC). */
+void VCP_QuarantineRx(uint32_t ms)
+{
+    const uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    VCP_RxBufPointer = 0;
+    VCP_ReadIndex    = 0;
+    cdc_acm_rx_total = 0;
+    if (ms) {
+        vcp_quarantine_until = SCHEDULER_GetTick10ms() + (ms + 9u) / 10u;
+        vcp_quarantining = true;
+    } else {
+        vcp_quarantining = false;
+    }
+    __set_PRIMASK(primask);
+}
+
+bool VCP_RxQuarantined(void)
+{
+    if (!vcp_quarantining)
+        return false;
+    const uint32_t now = SCHEDULER_GetTick10ms();
+    if ((int32_t)(vcp_quarantine_until - now) > 0) {
+        /* Discard everything received so far; keep the ring from lapping. */
+        VCP_ReadIndex = (uint16_t)(VCP_RxBufPointer & (VCP_RX_BUF_SIZE - 1u));
+        return true;
+    }
+    const uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    if (vcp_quarantining) {
+        VCP_RxBufPointer = 0;
+        VCP_ReadIndex    = 0;
+        cdc_acm_rx_total = 0;
+        vcp_quarantining = false;
+    }
+    __set_PRIMASK(primask);
+    return false;
+}
+#endif
 
 #ifdef ENABLE_FEAT_F4HWN_K5VIEWER
 static uint8_t      k5v_read_ptr = 0;

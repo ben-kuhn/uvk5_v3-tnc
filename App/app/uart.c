@@ -202,7 +202,7 @@ typedef union
 #if defined(ENABLE_USB)
     static uint32_t VCP_Timestamp;
     static UART_Command_t VCP_Command;
-    uint16_t VCP_ReadIndex;   /* also read by overlay apps (app_overlay.c) */
+    volatile uint16_t VCP_ReadIndex; /* also read by overlay apps (app_overlay.c) */
 #endif
 
 // static bool     bIsEncrypted = true;
@@ -737,7 +737,7 @@ bool UART_IsCommandAvailable(uint32_t Port)
     uint16_t DmaLength;
     uint8_t *ReadBuf;
     uint16_t ReadBufSize;
-    uint16_t *pReadPointer;
+    volatile uint16_t *pReadPointer;
     UART_Command_t *pUART_Command;
 
     if(0){}
@@ -755,6 +755,10 @@ bool UART_IsCommandAvailable(uint32_t Port)
     else if (Port == UART_PORT_VCP)
     {
 #if defined(ENABLE_KISSTNC)
+        /* Discard host bytes still streaming out of a just-exited TNC. */
+        if (VCP_RxQuarantined())
+            return false;
+
         /* 1024-byte ring: the ISR can leave the pointer at the ring size */
         DmaLength = VCP_RxBufPointer & (sizeof(VCP_RxBuf) - 1u);
 #else
