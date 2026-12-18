@@ -41,8 +41,23 @@
 
 #define SECTOR_SIZE 0x1000
 #define PAGE_SIZE 0x100
+#define SECTOR_CACHE_INVALID 0x1000000u
 
-static uint32_t SectorCacheAddr = 0x1000000;
+#if defined(ENABLE_KISSTNC)
+/* The KISS TNC borrows the 4 KiB sector cache as its three slicer frame
+ * buffers while the app runs. The owner flag blocks flash writes for that
+ * whole interval; the address sentinel makes the first write after release
+ * re-read its sector from flash instead of trusting whatever frame bytes are
+ * left in memory. */
+enum {
+    SECTOR_CACHE_FLASH = 0,
+    SECTOR_CACHE_KISS  = 1,
+};
+static volatile uint8_t SectorCacheOwner
+    __attribute__((section(".data"))) = SECTOR_CACHE_FLASH;
+#endif
+
+static volatile uint32_t SectorCacheAddr = SECTOR_CACHE_INVALID;
 #ifdef ENABLE_FEAT_F4HWN_MULTIBOOT_OVERLAY
 /* The restore-only RAM stub is copied over this cache immediately before it
  * erases internal flash. A reset always follows, so the cache is never needed
@@ -54,6 +69,30 @@ static uint8_t SectorCache[SECTOR_SIZE];
 #endif
 static uint8_t BlackHole[4] __attribute__((aligned(4)));
 static volatile bool TC_Flag;
+
+_Static_assert(SECTOR_CACHE_INVALID >= 0x00200000u,
+               "the cache-invalid address must lie outside the external flash");
+
+#if defined(ENABLE_KISSTNC)
+/* A flash write while the KISS app owns the sector cache would program frame
+ * bytes into channel/settings memory, and would also corrupt the live slicer
+ * buffers. The guard should be unreachable; reset rather than continue with an
+ * unknown cache owner. Startup restores the invalid state. */
+static void SectorCacheFault(void)
+{
+    __disable_irq();
+    NVIC_SystemReset();
+    for (;;) { }
+}
+
+static inline void SectorCacheRequireFlash(void)
+{
+    if (SectorCacheOwner != SECTOR_CACHE_FLASH)
+        SectorCacheFault();
+}
+#else
+#define SectorCacheRequireFlash() do { } while (0)
+#endif
 
 #ifdef ENABLE_FEAT_F4HWN_MULTIBOOT
 /* Active settings-bank base (see py25q16.h). 0 = bank 0 / historical
@@ -312,12 +351,14 @@ void PY25Q16_ReadBufferPhysical(uint32_t Address, void *pBuffer, uint32_t Size)
 // never trust stale data afterwards.
 void PY25Q16_SectorErasePhysical(uint32_t Address)
 {
+    SectorCacheRequireFlash();
     SectorErase(Address);                 // caller supplies a 4 KiB-aligned address
     PY25Q16_InvalidateCache();
 }
 
 void PY25Q16_WriteBufferPhysical(uint32_t Address, const void *pBuffer, uint32_t Size)
 {
+    SectorCacheRequireFlash();
     // Program across page boundaries; the caller must have erased the sector(s).
     SectorProgram(Address, (const uint8_t *)pBuffer, Size);
     PY25Q16_InvalidateCache();
@@ -338,6 +379,7 @@ void PY25Q16_ReadBufferSafe(uint32_t Address, void *pBuffer, uint32_t Size)
 
 void PY25Q16_WriteBuffer(uint32_t Address, const void *pBuffer, uint32_t Size, bool Append)
 {
+    SectorCacheRequireFlash();
     Address = BankMap(Address);   /* map once; internal reads use *Raw below */
 
 #ifdef DEBUG
@@ -427,6 +469,7 @@ void PY25Q16_WriteBuffer(uint32_t Address, const void *pBuffer, uint32_t Size, b
 
 void PY25Q16_SectorErase(uint32_t Address)
 {
+    SectorCacheRequireFlash();
     Address = BankMap(Address);
     Address -= (Address % SECTOR_SIZE);
     SectorErase(Address);
@@ -440,8 +483,41 @@ void PY25Q16_InvalidateCache(void)
 {
     /* Same "no sector cached" sentinel as the initial value: the next write
      * re-reads its sector from flash instead of trusting SectorCache. */
-    SectorCacheAddr = 0x1000000;
+    SectorCacheAddr = SECTOR_CACHE_INVALID;
 }
+
+#if defined(ENABLE_KISSTNC)
+/* Hand the sector cache to the KISS app for its slicer frame buffers. The
+ * owner is closed first so any flash write from this point on is a hard fault,
+ * not a frame-data write. The cache is invalidated before the buffers touch
+ * it. */
+uint8_t *PY25Q16_BorrowSectorCache(uint32_t *Size)
+{
+    if (!Size || SectorCacheOwner != SECTOR_CACHE_FLASH)
+        SectorCacheFault();
+
+    WaitWIP();                         /* no flash erase/program in flight */
+    SectorCacheOwner = SECTOR_CACHE_KISS;
+    PY25Q16_InvalidateCache();
+    *Size = SECTOR_SIZE;
+    return SectorCache;
+}
+
+/* Return the cache to flash. The caller must already have stopped using the
+ * slicer buffers in SectorCache; invalidate before opening the owner so the
+ * next writer re-reads its sector even if something goes wrong after this
+ * point. */
+void PY25Q16_ReleaseSectorCache(void)
+{
+    if (SectorCacheOwner != SECTOR_CACHE_KISS)
+        SectorCacheFault();
+
+    PY25Q16_InvalidateCache();
+    if (SectorCacheAddr != SECTOR_CACHE_INVALID)
+        SectorCacheFault();
+    SectorCacheOwner = SECTOR_CACHE_FLASH;
+}
+#endif
 
 #ifdef ENABLE_FEAT_F4HWN_OVERLAY_APPS
 /* Expose the 4 KiB sector cache as the overlay-app workspace. It lives in
@@ -449,6 +525,7 @@ void PY25Q16_InvalidateCache(void)
  * place once copied in. The caller InvalidateCache()s around its use. */
 uint8_t *PY25Q16_OverlayBuffer(void)
 {
+    SectorCacheRequireFlash();
     return SectorCache;
 }
 
@@ -458,6 +535,7 @@ uint8_t *PY25Q16_OverlayBuffer(void)
  * call and cannot take its data from the workspace it reloads. */
 void PY25Q16_OverlayWriteSector(uint32_t Address)
 {
+    SectorCacheRequireFlash();
     Address = BankMap(Address);
     WaitWIP();
     SectorErase(Address);

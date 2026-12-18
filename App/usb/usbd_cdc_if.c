@@ -90,6 +90,7 @@ USB_MEM_ALIGNX uint8_t read_buffer[128];
 // USB_MEM_ALIGNX uint8_t write_buffer[4];
 
 static cdc_acm_rx_buf_t client_rx_buf = {0};
+static volatile bool cdc_rx_armed = false;
 
 #if defined(ENABLE_FEAT_F4HWN_OVERLAY_APPS) || defined(ENABLE_KISSTNC)
 /* Bytes received since boot (overlay apps detect a lapped ring with it) and
@@ -106,28 +107,64 @@ volatile bool ep_tx_busy_flag = false;
 #define CDC_MAX_MPS 64
 #endif
 
+/* True when the RX ring has room for another staging packet. With a read
+ * pointer configured, keep at least one byte free so equal read/write
+ * positions unambiguously mean empty, never full. The ring size is a power of
+ * two (VCP_SetRxBuffer enforces it). */
+static bool cdc_rx_can_arm(void)
+{
+    cdc_acm_rx_buf_t *rx_buf = &client_rx_buf;
+    if (!rx_buf->buf || !rx_buf->write_pointer)
+        return true;                      /* no ring yet: preserve legacy rearm */
+    if (rx_buf->size < 2u || !rx_buf->read_pointer)
+        return true;                      /* flow control not configured */
+    if (rx_buf->size & (rx_buf->size - 1u))
+        return true;                      /* non-power-of-two: cannot mask */
+
+    const uint32_t mask = rx_buf->size - 1u;
+    const uint32_t w = *rx_buf->write_pointer & mask;
+    const uint32_t r = (uint32_t)(*rx_buf->read_pointer) & mask;
+    const uint32_t used = (w - r) & mask;
+    return (rx_buf->size - used) > sizeof(read_buffer);
+}
+
+/* Arm the next OUT transfer if the ring has room. Otherwise leave the
+ * completed packet's OPR set: the USB peripheral NAKs the host until
+ * cdc_acm_rx_resume() has room again. Called from the USB ISR or with the USB
+ * IRQ masked. */
+static void cdc_rx_arm(void)
+{
+    cdc_rx_armed = false;
+    if (!cdc_rx_can_arm())
+        return;
+    if (usbd_ep_start_read(CDC_OUT_EP, read_buffer, sizeof(read_buffer)) == 0)
+        cdc_rx_armed = true;
+}
+
 void usbd_configure_done_callback(void)
 {
 #if defined(ENABLE_FEAT_F4HWN_OVERLAY_APPS) || defined(ENABLE_KISSTNC)
     cdc_acm_config_count++;
 #endif
-    /* setup first out ep read transfer */
-    usbd_ep_start_read(CDC_OUT_EP, read_buffer, sizeof(read_buffer));
+    /* setup first out ep read transfer (or wait for the consumer if full) */
+    cdc_rx_arm();
 }
 
 void usbd_cdc_acm_bulk_out(uint8_t ep, uint32_t nbytes)
 {
     cdc_acm_rx_buf_t *rx_buf = &client_rx_buf;
-    if (nbytes && rx_buf->buf)
+    if (nbytes && rx_buf->buf && rx_buf->size)
     {
         const uint8_t *buf = read_buffer;
 #if defined(ENABLE_FEAT_F4HWN_OVERLAY_APPS) || defined(ENABLE_KISSTNC)
         cdc_acm_rx_total += nbytes;
 #endif
+        uint8_t *const ring = rx_buf->buf;
+        const uint32_t ring_size = rx_buf->size;
         uint32_t pointer = *rx_buf->write_pointer;
         while (nbytes)
         {
-            const uint32_t rem = rx_buf->size - pointer;
+            const uint32_t rem = ring_size - pointer;
             if (0 == rem)
             {
                 pointer = 0;
@@ -135,7 +172,7 @@ void usbd_cdc_acm_bulk_out(uint8_t ep, uint32_t nbytes)
             }
 
             uint32_t size = rem < nbytes ? rem : nbytes;
-            memcpy(rx_buf->buf + pointer, buf, size);
+            memcpy(ring + pointer, buf, size);
             buf += size;
             nbytes -= size;
             pointer += size;
@@ -144,8 +181,8 @@ void usbd_cdc_acm_bulk_out(uint8_t ep, uint32_t nbytes)
         *rx_buf->write_pointer = pointer;
     }
 
-    /* setup next out ep read transfer */
-    usbd_ep_start_read(CDC_OUT_EP, read_buffer, sizeof(read_buffer));
+    /* setup next out ep read transfer, unless the ring needs the host to wait */
+    cdc_rx_arm();
 }
 
 void usbd_cdc_acm_bulk_in(uint8_t ep, uint32_t nbytes)
@@ -174,8 +211,11 @@ struct usbd_interface intf1;
 
 void cdc_acm_init(cdc_acm_rx_buf_t rx_buf)
 {
-    // client_rx_buf = rx_buf;
-    memcpy(&client_rx_buf, &rx_buf, sizeof(cdc_acm_rx_buf_t));
+    client_rx_buf.buf = rx_buf.buf;
+    client_rx_buf.size = rx_buf.size;
+    client_rx_buf.write_pointer = rx_buf.write_pointer;
+    client_rx_buf.read_pointer = rx_buf.read_pointer;
+    cdc_rx_armed = false;
     *client_rx_buf.write_pointer = 0;
 
     usbd_desc_register(cdc_descriptor);
@@ -184,6 +224,58 @@ void cdc_acm_init(cdc_acm_rx_buf_t rx_buf)
     usbd_add_endpoint(&cdc_out_ep);
     usbd_add_endpoint(&cdc_in_ep);
     usbd_initialize();
+}
+
+/* Change the RX ring without touching a pending OUT transfer. The caller
+ * masks the USB IRQ, resets the write pointer and then re-enables it. The
+ * endpoint's own 128-byte staging buffer is unchanged, so an in-flight USB
+ * packet is copied into whichever ring is active when its callback runs. */
+void cdc_acm_set_rx_buffer(uint8_t *buf, uint32_t size)
+{
+    const uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    client_rx_buf.buf = buf;
+    client_rx_buf.size = size;
+    __COMPILER_BARRIER();
+    __set_PRIMASK(primask);
+}
+
+uint8_t *cdc_acm_get_rx_buffer(void)
+{
+    return client_rx_buf.buf;
+}
+
+uint32_t cdc_acm_get_rx_buffer_size(void)
+{
+    return client_rx_buf.size;
+}
+
+/* Configure OUT-endpoint backpressure on the RX ring. With a read pointer the
+ * ISR stops re-arming the endpoint when the ring lacks room for one staging
+ * packet; the consumer advances *read_pointer and calls cdc_acm_rx_resume().
+ * NULL restores always-rearm behavior and immediately resumes a paused
+ * endpoint. Caller-provided ring reset/pointer changes may hold the USB IRQ
+ * masked; nested masking is preserved. */
+void cdc_acm_set_rx_flow_control(volatile uint16_t *read_pointer)
+{
+    const uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    client_rx_buf.read_pointer = read_pointer;
+    if (!cdc_rx_armed)
+        cdc_rx_arm();
+    __COMPILER_BARRIER();
+    __set_PRIMASK(primask);
+}
+
+/* Resume a paused OUT endpoint once the ring has room. Idempotent. */
+void cdc_acm_rx_resume(void)
+{
+    const uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    if (!cdc_rx_armed)
+        cdc_rx_arm();
+    __COMPILER_BARRIER();
+    __set_PRIMASK(primask);
 }
 
 volatile uint8_t dtr_enable = 0;

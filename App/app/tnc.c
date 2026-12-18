@@ -4,11 +4,13 @@
  * change: it talks to the radio only through app_api_t.  The overlay loader
  * implemented that table on top of the firmware for a 4 KiB blob; here the
  * same calls go straight to the firmware, so the app runs from flash with the
- * normal stack and a much larger KISS receive ring.
+ * normal stack. The 4 KiB external-flash sector cache is lent to the app for
+ * its three FRAME_MAX slicer buffers while it runs; the USB ring stays at 1 KiB.
  */
 #include <string.h>
 #include "tnc.h"
 #include "apps/app_api.h"
+#include "apps/kisstnc/kisstnc_app.h"
 #include "driver/st7565.h"
 #include "driver/keyboard.h"
 #include "driver/system.h"
@@ -35,8 +37,6 @@ extern void app_main(const app_api_t *api);
 extern const uint8_t tnc_assets[];
 extern const uint16_t tnc_assets_len;
 
-#define TNC_RX_MASK ((uint16_t)(VCP_RX_BUF_SIZE - 1u))
-
 _Static_assert((VCP_RX_BUF_SIZE & (VCP_RX_BUF_SIZE - 1u)) == 0u,
                "the KISS ring size must be a power of two");
 
@@ -44,13 +44,52 @@ _Static_assert((VCP_RX_BUF_SIZE & (VCP_RX_BUF_SIZE - 1u)) == 0u,
 static bool     s_claimed;
 static uint32_t s_read_total;
 static uint8_t  s_evt;
+static uint8_t *s_rx_buf;
+static uint32_t s_rx_size;
+static uint16_t s_rx_mask;
 
-static void s_flush(void)
+static void s_ring_fatal(void)
+{
+    __disable_irq();
+    NVIC_SystemReset();
+    for (;;) { }
+}
+
+/* Point the USB CDC ring at a new buffer. The IRQ is masked so the ISR cannot
+ * copy a packet into the old buffer after the indexes are reset. A non-NULL
+ * read_pointer enables endpoint backpressure for the TNC; NULL restores the
+ * command parser's always-rearm behavior and resumes a paused OUT endpoint. */
+static void s_set_ring(uint8_t *buf, uint32_t size, volatile uint16_t *read_pointer)
 {
     const uint32_t primask = __get_PRIMASK();
     __disable_irq();
-    VCP_ReadIndex    = (uint16_t)(VCP_RxBufPointer & TNC_RX_MASK);
-    s_read_total     = cdc_acm_rx_total;
+    if (!VCP_SetRxBuffer(buf, size) ||
+        VCP_RxData() != buf || VCP_RxSize() != size)
+    {
+        __set_PRIMASK(primask);
+        s_ring_fatal();
+    }
+    VCP_RxBufPointer = 0;
+    VCP_ReadIndex    = 0;
+    cdc_acm_rx_total = 0;
+    s_read_total     = 0;
+    VCP_SetRxFlowControl(read_pointer);
+    s_rx_buf         = VCP_RxData();
+    s_rx_size        = VCP_RxSize();
+    s_rx_mask        = VCP_RxMask();
+    __COMPILER_BARRIER();
+    __set_PRIMASK(primask);
+}
+
+static void s_flush(void)
+{
+    if (!s_rx_buf)
+        return;
+    const uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    VCP_ReadIndex = (uint16_t)(VCP_RxBufPointer & s_rx_mask);
+    s_read_total  = cdc_acm_rx_total;
+    VCP_RxResume();
     __set_PRIMASK(primask);
 }
 
@@ -68,23 +107,25 @@ static bool s_claim(uint8_t port)
 
 static uint16_t s_read(uint8_t port, void *buf, uint16_t len)
 {
-    if (!s_claim(port))
+    if (!s_claim(port) || !s_rx_buf)
         return 0;
-    if (cdc_acm_rx_total - s_read_total >= sizeof(VCP_RxBuf)) {
+    if (cdc_acm_rx_total - s_read_total >= s_rx_size) {
         s_flush();
         s_evt |= APP_SERIAL_LOST;
     }
-    const uint16_t w = (uint16_t)(VCP_RxBufPointer & TNC_RX_MASK);
+    const uint16_t w = (uint16_t)(VCP_RxBufPointer & s_rx_mask);
     __COMPILER_BARRIER();                 /* ISR-filled ring: read after w */
-    uint16_t r = (uint16_t)(VCP_ReadIndex & TNC_RX_MASK);
+    uint16_t r = (uint16_t)(VCP_ReadIndex & s_rx_mask);
     uint8_t *p = buf;
     uint16_t n = 0;
     while (n < len && r != w) {
-        p[n++] = VCP_RxBuf[r];
-        r = (uint16_t)((r + 1u) & TNC_RX_MASK);
+        p[n++] = s_rx_buf[r];
+        r = (uint16_t)((r + 1u) & s_rx_mask);
     }
     VCP_ReadIndex = r;
     s_read_total += n;
+    if (n)
+        VCP_RxResume();
     return n;
 }
 
@@ -277,7 +318,26 @@ void APP_RunKissTnc(void)
     s_claimed = false;
     (void)KEYBOARD_GetKey();              /* absorb the key that launched us */
 
+    /* Borrow the flash sector cache for the app's three FRAME_MAX slicer
+     * buffers. The flash driver refuses (resets) any write to it until
+     * Release, and Release invalidates the cache so the next settings write
+     * re-reads its sector. The USB ring stays the normal 1 KiB VCP buffer. */
+    uint32_t work_size;
+    uint8_t *work = PY25Q16_BorrowSectorCache(&work_size);
+    tnc_set_work_buffer(work, work_size);
+    VCP_QuarantineRx(0);
+    s_set_ring(VCP_RxBuf, sizeof(VCP_RxBuf), &VCP_ReadIndex);
+
     app_main(&tnc_api);
+
+    /* Disable endpoint backpressure, discard KISS leftovers and stop using the
+     * flash cache before the main loop can save settings again. Quarantine
+     * briefly so bytes the host still has in flight cannot reach the command
+     * parser as a bogus command. */
+    s_set_ring(VCP_RxBuf, sizeof(VCP_RxBuf), NULL);
+    VCP_QuarantineRx(100u);
+    tnc_set_work_buffer(NULL, 0);
+    PY25Q16_ReleaseSectorCache();
 
     /* The app owned the keyboard and consumed the F key's release, so the
      * main loop's GENERIC_Key_F() never toggled the function latch off.
@@ -286,9 +346,7 @@ void APP_RunKissTnc(void)
     gKeyInputCountdown = 0;
     gUpdateDisplay = true;
 
-    /* Drop whatever the app left unread so the command parser cannot see KISS
-     * fragments, then hand the radio back exactly as it was. */
-    s_flush();
+    /* s_set_ring() already dropped whatever the app left unread. */
     gEeprom.RX_VFO = saved_rx_vfo;
     gRxVfo = saved_rx;
     gTxVfo = saved_tx;
