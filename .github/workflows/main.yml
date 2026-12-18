@@ -99,3 +99,7 @@ jobs:
           chirp/f4hwn.tnc.chirp.py
         generate_release_notes: true
         fail_on_unmatched_files: true
+        # Semver pre-release suffixes (v0.2.0-rc.1) stay prereleases and are
+        # never marked as the repository's latest release.
+        prerelease: ${{ contains(github.ref_name, '-') }}
+        make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
