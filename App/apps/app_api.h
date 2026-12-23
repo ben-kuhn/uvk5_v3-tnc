@@ -450,6 +450,7 @@ enum { APP_SERIAL_USB = 0, APP_SERIAL_KPLUG = 1 };
 #define APP_SERIAL_LOST    0x04u  /* event: received bytes overwritten unread */
 #define APP_SERIAL_TIMEOUT 0x08u  /* event: a write timed out, data dropped   */
 #define APP_SERIAL_ENUM    0x10u  /* event: USB (re-)enumerated by a host     */
+#define APP_SERIAL_TX_BUSY 0x20u  /* USB: a serial_write transfer is in flight */
 
 /* Unconditional, for the same reason: these offsets are what the apps and
  * the firmware must agree on, whatever the build options. */

@@ -131,16 +131,17 @@ static uint16_t s_read(uint8_t port, void *buf, uint16_t len)
 
 static bool s_write(uint8_t port, const void *buf, uint16_t len)
 {
-    if (!s_claim(port) || !dtr_enable)
+    if (!s_claim(port))
         return false;
-    if (!len)
+    if (!buf && !len) {                   /* cancel an in-flight transfer */
+        cdc_acm_cancel_send();
         return true;
-    cdc_acm_data_send_with_dtr(buf, len);
-    if (!dtr_enable) {                    /* the host went away */
-        s_evt |= APP_SERIAL_TIMEOUT;
-        return false;
     }
-    return true;
+    if (!dtr_enable || !len)
+        return dtr_enable;
+    if (ep_tx_busy_flag)
+        return false;                     /* busy: caller retries next sample */
+    return cdc_acm_start_send(buf, len);
 }
 
 static uint8_t s_ctl(uint8_t port, uint32_t baud)
@@ -152,6 +153,8 @@ static uint8_t s_ctl(uint8_t port, uint32_t baud)
     s_evt = 0;
     if (dtr_enable)
         st |= APP_SERIAL_HOST;
+    if (ep_tx_busy_flag)
+        st |= APP_SERIAL_TX_BUSY;
     static uint8_t last_enum;
     const uint8_t c = cdc_acm_config_count;
     if (c != last_enum) {

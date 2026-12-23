@@ -150,6 +150,23 @@ got, _, _ = run_tnc(adc)
 check('RX max AX.25 frame (8 digipeaters, N1=256)', got == [maxframe[:-2]],
       'got %d frames' % len(got))
 
+# A short received frame must still fit while two large TX frames occupy both
+# large slots: the small control pool is shared separately, so queued uplink
+# data cannot starve downlink ACKs (and vice-versa). Without it an incoming
+# RR/received frame while the TX window is queued would be dropped.
+large1 = build('N0CALL-7', dst='APDR16', info='L' * 200)
+large2 = build('N0CALL-7', dst='APDR16', info='M' * 200)
+short_rx = build('N0CALL-7', dst='APDR16', info='SHORT')
+host = kiss(large1[:-2]) + kiss(large2[:-2])
+# Start the received frame before the first housekeeping slot so DCD is busy
+# while both TX frames wait, trim most of sine_wave's fixed 100 ms lead so the
+# first 100 ms house slot sees an active carrier.
+adc = channel(sine_wave(short_rx), 'std', 0, 0, 0, 12, gap_ms=0)[900:]
+adc += [2048] * 1200
+got, _, _ = run_tnc(adc, host)
+check('RX short frame while two large TX frames fill the pool',
+      got == [short_rx[:-2]], 'got %s' % [g[:8].hex() for g in got])
+
 # A 1 KiB information frame with the full ten-address path exercises the
 # borrowed slicer workspace and the 2 x 1,124-byte frame pool.
 big1k = build('N0CALL-7', dst='APDR16',

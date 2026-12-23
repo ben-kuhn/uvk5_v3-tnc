@@ -30,6 +30,7 @@
 
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "py32f071_ll_flash.h"
 
 /* Private define ------------------------------------------------------------*/
 /* Private variables ---------------------------------------------------------*/
@@ -67,8 +68,46 @@ int main(void)
   */
 static void APP_SystemClockConfig(void)
 {
-  // Bootloader has setup clock for us
+  /* HSI 16 MHz x PLL 3 = 48 MHz.  The CTC auto-trimmer only calibrates the
+   * PLL48M clock in this HSI configuration; the stock bootloader leaves the
+   * HSI on another setting, which left the packet clock ~0.6 % slow. */
+  LL_RCC_HSI_Enable();
+  LL_RCC_HSI_SetCalibFreq(LL_RCC_HSICALIBRATION_16MHz);
+  while (LL_RCC_HSI_IsReady() != 1)
+  {
+  }
+
+  LL_RCC_SetHSIDiv(LL_RCC_HSI_DIV_1);
+  LL_RCC_SetSysClkSource(LL_RCC_SYS_CLKSOURCE_HSISYS);
+  while (LL_RCC_GetSysClkSource() != LL_RCC_SYS_CLKSOURCE_STATUS_HSISYS)
+  {
+  }
+
+  LL_RCC_PLL_Disable();
+  while (LL_RCC_PLL_IsReady() != 0)
+  {
+  }
+  LL_RCC_PLL_SetMainSource(LL_RCC_PLLSOURCE_HSI);
+  LL_RCC_PLL_SetMulFactor(LL_RCC_PLLMUL_3);
+  LL_RCC_PLL_Enable();
+  while (LL_RCC_PLL_IsReady() != 1)
+  {
+  }
+
+  LL_RCC_SetAHBPrescaler(LL_RCC_SYSCLK_DIV_1);
+  LL_FLASH_SetLatency(LL_FLASH_LATENCY_1);
+  while (LL_FLASH_GetLatency() != LL_FLASH_LATENCY_1)
+  {
+  }
+
+  LL_RCC_SetSysClkSource(LL_RCC_SYS_CLKSOURCE_PLL);
+  while (LL_RCC_GetSysClkSource() != LL_RCC_SYS_CLKSOURCE_STATUS_PLL)
+  {
+  }
+
+  LL_RCC_SetAPB1Prescaler(LL_RCC_APB1_DIV_1);
   LL_SetSystemCoreClock(48000000);
+  LL_FLASH_TIMMING_SEQUENCE_CONFIG_16M();
 }
 
 /**

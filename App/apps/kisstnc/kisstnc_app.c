@@ -99,12 +99,12 @@ static inline volatile uint32_t *hw(uint32_t a){
 #define FS             9600u
 #define CYC_PER_SAMPLE (48000000u / FS)            /* 5000 */
 #define CYC_PER_BIT    (48000000u / 1200u)         /* 40000: exact */
-#define SERIAL_EVERY   1u      /* samples between USB reads (104 us): the resident
-                                * build's ring is 1024 B, so a full KISS frame
-                                * must be streamed, not read every 10 ms */
+#define SERIAL_EVERY   8u      /* samples between USB reads (833 us): the 1 KiB
+                                * ring and CDC backpressure hold a full KISS
+                                * frame, so polling USB every sample spends
+                                * too much of the 5,000-cycle sample budget */
 #define DRAW_SLOTS     20u     /* redraw every second                             */
-#define RX_DRAIN_SAMPLES 480u  /* 50 ms at 9.6 kHz: at most one RX frame to host */
-#define DUP_MS         1000u   /* the same frame from another slicer              */
+#define DUP_MS         100u    /* the same frame from another slicer (100 ms)      */
 
 /* ---- demodulator (APRS RX, test/model_rx.py class Demod) ---- */
 #define BP_B0       5356
@@ -128,7 +128,16 @@ static inline volatile uint32_t *hw(uint32_t a){
 #define FRAME_POOL  2u     /* two staging slots: the slicer buffers live in the
                             * borrowed flash-cache workspace. A long v2.2
                             * window streams through these two slots in one
-                            * keyup. Power of two for the queue masks. */
+                            * keyup. Power of two for the pool bit mask. */
+#define SMALL_MAX   88u    /* largest short frame held in the small pool: an
+                            * AX.25 control frame with ten addresses (70+2+2 =
+                            * 74) and room for PID/short UI/ACK traffic */
+#define SMALL_POOL  8u     /* short RX/TX frames (RR/REJ/SREJ/UA/SABME/...)
+                            * live apart from the two large data slots so a
+                            * queued TX window cannot starve incoming ACKs */
+#define SLOT_SMALL  0x80u  /* slot-id bit: small pool entry                 */
+#define SLOT_QUEUE_N (FRAME_POOL + SMALL_POOL)
+#define SMALL_WORK_BYTES (SMALL_POOL * sizeof(small_frame_t))
 #define FEND        0xC0u
 #define FESC        0xDBu
 #define TFEND       0xDCu
@@ -162,11 +171,12 @@ static inline volatile uint32_t *hw(uint32_t a){
 #define CFG_MAGIC   0xA5u  /* KISS TNC config byte 1; byte 2 is the twist */
 
 _Static_assert((FRAME_POOL&(FRAME_POOL-1u))==0u,
-               "FRAME_POOL must be a power of two for the queue masks");
+               "FRAME_POOL must be a power of two for the pool mask");
 _Static_assert(FRAME_MAX >= IL2P_MAX_ENCODED,
                "the IL2P encoded frame must fit the shared frame buffer");
 
 typedef struct { uint16_t len; uint8_t buf[FRAME_MAX]; } frame_t;
+typedef struct { uint16_t len; uint8_t buf[SMALL_MAX]; } small_frame_t;
 
 typedef struct {
     int32_t  dc;
@@ -205,30 +215,39 @@ static struct {
     uint8_t  busyMax;                  /* busy slots before forcing housekeeping  */
     uint8_t  fullduplex;               /* KISS 5: nonzero = TX without CSMA       */
     bool     quit, host, txReady, kIn, kEsc, redraw, sending, reinit, rxOnly;
+    bool     usbTxBusy;                /* USB IN endpoint has a chunk in flight    */
     bool     il2p;                     /* on-air framing: IL2P instead of AX.25/HDLC */
+    bool     outActive, outBusy, outFinal;
+    uint8_t  outPhase;                 /* 0 start, 1 data, 2 tail, 3 done         */
+    uint8_t  outSlot;                  /* slot being streamed to the host         */
+    uint16_t outLen, outPos;
     uint16_t kLen, nLost;
     uint16_t nRx, nTx;                 /* unique RX / transmitted frames        */
     uint16_t nTo, nOv, nRe;            /* USB link events (serial_ctl)          */
     int16_t  rssi;                     /* last heard frame's level, dBm         */
     bool     conn;                     /* AX.25 link up (SABM/UA seen)         */
-    uint8_t  rxHead, rxTail;           /* RX queue: indices into the frame pool   */
-    uint8_t  txHead, txTail;           /* TX queue: indices into the frame pool   */
-    uint8_t  poolUsed;                 /* one bit per frame slot in use           */
-    uint8_t  txSlot;                   /* slot the KISS parser is filling, 0xFF=none */
+    uint8_t  rxHead, rxTail;           /* RX queue: slot IDs                    */
+    uint8_t  txHead, txTail;           /* TX queue: slot IDs                    */
+    uint8_t  poolUsed;                 /* one bit per large frame slot in use   */
+    uint8_t  smallUsed;                /* one bit per small frame slot in use   */
+    uint8_t  txSlot;                   /* large slot the KISS parser is filling, 0xFF=none */
     uint16_t houseEvery;               /* SLOTTIME, in samples (KISS 3)           */
     uint16_t dupLen;                   /* the last frame accepted: length, hash, time */
     uint16_t dupKey;
     const app_api_t *A;
-    frame_t *pool;                     /* FRAME_POOL slots (app_main's stack)     */
+    frame_t *pool;                     /* FRAME_POOL large slots (app_main stack) */
+    small_frame_t *small;              /* SMALL_POOL slots (borrowed workspace tail) */
     uint8_t *tx;                       /* build buffer = pool[txSlot].buf         */
-    uint8_t  rxq[FRAME_POOL];          /* RX queue: slot indices                  */
-    uint8_t  txq[FRAME_POOL];          /* TX queue: slot indices                  */
+    uint8_t  rxq[SLOT_QUEUE_N];        /* RX queue: slot IDs                      */
+    uint8_t  txq[SLOT_QUEUE_N];        /* TX queue: slot IDs                      */
+    uint8_t  out[64];                  /* one KISS output chunk to USB            */
     uint8_t  kbuf[128];                /* USB read-ahead for the KISS parser      */
     uint8_t  iout[FRAME_MAX];          /* IL2P decoded AX.25 / TX encoded frame   */
     uint8_t  koff, klen, kDrop;
     uint32_t tPrev, tCyc, next;
     uint32_t tBusy;                    /* last housekeeping slot with DCD busy */
     uint32_t tDup;
+    uint32_t outStart;
     uint32_t savedSqr3, savedSmpr3;
     char     peer[11];                 /* connected (or last worked) callsign     */
 } g;
@@ -306,23 +325,41 @@ static uint16_t adcRead(void){
 static void usbState(void){
     uint8_t st=g.A->serial_ctl(APP_SERIAL_USB,0);
     g.host=(st&APP_SERIAL_HOST)!=0;
+    g.usbTxBusy=(st&APP_SERIAL_TX_BUSY)!=0;
     if(st&APP_SERIAL_TIMEOUT) g.nTo++;
     if(st&APP_SERIAL_LOST)    g.nOv++;
     if(st&APP_SERIAL_ENUM)    g.nRe++;
     if(st&(APP_SERIAL_TIMEOUT|APP_SERIAL_LOST|APP_SERIAL_ENUM)) g.redraw=true;
 }
 
+/* Blocking chunk writer, used only by the key-2 test frame from housekeeping.
+ * The receiver's own host output uses the non-blocking rxPump() below so a
+ * USB IN wait never steals audio samples from the sampling loop. */
+static bool usbWriteBlock(const uint8_t *out,uint8_t k){
+    const app_api_t *A=g.A;
+    uint32_t t0=A->ticks_ms();
+    for(;;){
+        usbState();
+        if(!g.host) return false;
+        if(!g.usbTxBusy && A->serial_write(APP_SERIAL_USB,out,k)) return true;
+        if((uint32_t)(A->ticks_ms()-t0)>=50u){
+            A->serial_write(APP_SERIAL_USB,NULL,0);   /* cancel in-flight */
+            return false;
+        }
+        A->delay_ms(1);
+    }
+}
+
 /* ---- KISS out: one data frame, escaped, in 64-byte USB writes. A write the
  * host does not take ends the frame there: the next one starts with FEND, so
  * the host drops the cut frame and resyncs. ---- */
 static void kissSend(const uint8_t *f,uint16_t n){
-    const app_api_t *A=g.A;
     uint8_t out[64];
     uint8_t k=0;
     out[k++]=FEND; out[k++]=K_DATA;
     for(uint16_t i=0;i<=n;i++){
         if(k>=sizeof(out)-2u){
-            if(!A->serial_write(APP_SERIAL_USB,out,k)){ usbState(); return; }
+            if(!usbWriteBlock(out,k)){ usbState(); return; }
             k=0;
         }
         if(i==n){ out[k++]=FEND; break; }
@@ -331,45 +368,142 @@ static void kissSend(const uint8_t *f,uint16_t n){
         else if(b==FESC){ out[k++]=FESC; b=TFESC; }
         out[k++]=b;
     }
-    if(!A->serial_write(APP_SERIAL_USB,out,k)) usbState();
+    if(!usbWriteBlock(out,k)) usbState();
 }
 
-/* ---- KISS in: one shared frame pool. Both directions allocate from the
- * same FRAME_POOL slots: the link is half-duplex. A window is not buffered
- * whole; the host streams it through these slots as they free. ---- */
-static uint8_t allocSlot(void){
+/* ---- KISS in: two large slots for data frames, plus a small pool for
+ * control frames (RR/REJ/SREJ/UA/SABME/XID). The link is half-duplex: both
+ * pools are shared by RX and TX, but keeping short control frames out of the
+ * large slots means a queued TX window cannot starve incoming ACKs (or vice
+ * versa). ---- */
+static uint8_t qnext(uint8_t i){
+    return (uint8_t)(i + 1u == SLOT_QUEUE_N ? 0u : i + 1u);
+}
+
+static uint8_t allocBig(void){
     for(uint8_t i=0;i<FRAME_POOL;i++)
         if(!(g.poolUsed&(uint8_t)(1u<<i))){ g.poolUsed|=(uint8_t)(1u<<i); return i; }
     return 0xFFu;
 }
 
-static void freeSlot(uint8_t s){
-    if(s<FRAME_POOL) g.poolUsed&=(uint8_t)~(1u<<s);
+static uint8_t allocSmall(void){
+    for(uint8_t i=0;i<SMALL_POOL;i++)
+        if(!(g.smallUsed&(uint8_t)(1u<<i))){
+            g.smallUsed|=(uint8_t)(1u<<i);
+            return (uint8_t)(SLOT_SMALL|i);
+        }
+    return 0xFFu;
 }
 
-/* Send at most one received frame to the host. Called from the fixed 50 ms
- * cadence in listen(), independent of DCD and KISS SLOTTIME, so a real
- * back-to-back window burst drains while the channel is still busy. */
-static void drainRx(void){
-    if(!g.rxn) return;
-    uint8_t slot=g.rxq[g.rxHead];
-    frame_t *f=&g.pool[slot];
-    kissSend(f->buf,f->len);
-    g.rxHead=(uint8_t)((g.rxHead+1u)&(FRAME_POOL-1u));
+static uint8_t allocRxSlot(uint16_t n){
+    if(n<=SMALL_MAX){
+        uint8_t s=allocSmall();
+        if(s!=0xFFu) return s;
+    }
+    return allocBig();
+}
+
+static void freeSlot(uint8_t s){
+    if(s&SLOT_SMALL) g.smallUsed&=(uint8_t)~(1u<<(s&0x7Fu));
+    else if(s<FRAME_POOL) g.poolUsed&=(uint8_t)~(1u<<s);
+}
+
+static uint8_t *slotBuf(uint8_t s){
+    return (s&SLOT_SMALL)? g.small[s&0x7Fu].buf : g.pool[s].buf;
+}
+
+static uint16_t slotLen(uint8_t s){
+    return (s&SLOT_SMALL)? g.small[s&0x7Fu].len : g.pool[s].len;
+}
+
+static void setSlotLen(uint8_t s,uint16_t n){
+    if(s&SLOT_SMALL) g.small[s&0x7Fu].len=n;
+    else g.pool[s].len=n;
+}
+
+/* Non-blocking KISS output to the host. A received frame stays in its slot
+ * until its last 64-byte chunk has been taken by the USB IN endpoint; chunks
+ * are started from the sampling loop only when the endpoint is idle, so a
+ * slow or briefly busy host never stalls audio sampling and loses the next
+ * frame of a burst. */
+static void outFinish(bool sent){
+    (void)sent;
+    g.rxHead=qnext(g.rxHead);
     g.rxn--;
-    freeSlot(slot);
+    freeSlot(g.outSlot);
+    g.outActive=false;
+    g.outBusy=false;
+    g.outFinal=false;
     g.redraw=true;
+}
+
+static uint8_t outMakeChunk(void){
+    const uint8_t *f=slotBuf(g.outSlot);
+    uint16_t n=g.outLen;
+    uint8_t k=0;
+    if(g.outPhase==0u){ g.out[k++]=FEND; g.out[k++]=K_DATA; g.outPhase=1u; }
+    while(g.outPhase==1u){
+        if(g.outPos>=n){ g.outPhase=2u; break; }
+        uint8_t b=f[g.outPos];
+        uint8_t need=(uint8_t)((b==FEND||b==FESC)?2u:1u);
+        if(k+need>sizeof g.out) break;
+        if(b==FEND){ g.out[k++]=FESC; g.out[k++]=TFEND; }
+        else if(b==FESC){ g.out[k++]=FESC; g.out[k++]=TFESC; }
+        else g.out[k++]=b;
+        g.outPos++;
+    }
+    if(g.outPhase==2u && k<sizeof g.out){ g.out[k++]=FEND; g.outPhase=3u; }
+    g.outFinal=(g.outPhase==3u);
+    return k;
+}
+
+static void rxPump(void){
+    const app_api_t *A=g.A;
+    if(!g.outActive){
+        if(!g.rxn) return;
+        g.outSlot=g.rxq[g.rxHead];
+        g.outLen=slotLen(g.outSlot);
+        g.outPos=0;
+        g.outPhase=0;
+        g.outBusy=false;
+        g.outFinal=false;
+        g.outActive=true;
+        g.outStart=A->ticks_ms();
+    }
+    if(g.outBusy){
+        usbState();
+        if(g.host && g.usbTxBusy){
+            if((uint32_t)(A->ticks_ms()-g.outStart)>=50u){
+                A->serial_write(APP_SERIAL_USB,NULL,0); /* cancel */
+                outFinish(false);
+            }
+            return;
+        }
+        if(!g.host){ outFinish(false); return; }
+        g.outBusy=false;
+        if(g.outFinal){ outFinish(true); return; }
+    }
+    usbState();
+    if(!g.host){ outFinish(false); return; }
+    if(g.usbTxBusy) return;
+    uint8_t k=outMakeChunk();
+    if(!k){ outFinish(true); return; }
+    g.outStart=A->ticks_ms();
+    if(!A->serial_write(APP_SERIAL_USB,g.out,k)){ usbState(); outFinish(false); return; }
+    g.outBusy=true;
 }
 
 static void selectInput(void){
     if(g.kIn) return;                   /* already building a frame */
     if(g.txSlot==0xFFu){
-        g.txSlot=allocSlot();
-        if(g.txSlot==0xFFu) return;     /* pool full: let the host block */
+        g.txSlot=allocBig();
+        if(g.txSlot==0xFFu) return;     /* large pool busy: let the host wait */
         g.tx=g.pool[g.txSlot].buf;
     }
     g.kEsc=false; g.kLen=0; g.kIn=true;
 }
+
+static void sealTxFrame(uint8_t s,uint16_t len);
 
 static void handleKissFrame(uint8_t *buf,uint16_t len){
     if(len<2u) return;                 /* command byte + at least one value */
@@ -378,9 +512,21 @@ static void handleKissFrame(uint8_t *buf,uint16_t len){
         /* No 16-byte APRS minimum here: a KISS TNC must pass any data frame.
          * Winlink's B2 terminator is a 3-byte "FF\r". */
         if(g.txSlot==0xFFu) return;
-        g.pool[g.txSlot].len=len;
-        g.txq[g.txTail]=g.txSlot;
-        g.txTail=(uint8_t)((g.txTail+1u)&(FRAME_POOL-1u));
+        uint8_t id=g.txSlot;
+        /* Move short frames to the control pool so they do not hold a large
+         * data slot while queued for the air (and vice versa). */
+        if(len+2u<=SMALL_MAX){
+            uint8_t sid=allocSmall();
+            if(sid!=0xFFu){
+                memcpy(slotBuf(sid),buf,len);
+                setSlotLen(sid,len);
+                freeSlot(id);
+                id=sid;
+            } else setSlotLen(id,len);
+        } else setSlotLen(id,len);
+        sealTxFrame(id,len);
+        g.txq[g.txTail]=id;
+        g.txTail=qnext(g.txTail);
         g.txn++;
         g.txSlot=0xFFu;
         g.txReady=true;
@@ -463,11 +609,18 @@ static void kissPoll(void){
     }
 }
 
-/* CRC-16/X.25 (the AX.25 FCS), one byte: shared by the receiver and the sender. */
+/* ---- CRC-16/X.25 (the AX.25 FCS), nibble-table driven: the bitwise loop
+ * took ~1 ms for a 500-byte frame, long enough to slip a TX bit when it ran
+ * after the preamble, and slow enough to hurt the sampling loop. */
+static const uint16_t crcNib[16] = {
+    0x0000u, 0x1081u, 0x2102u, 0x3183u, 0x4204u, 0x5285u, 0x6306u, 0x7387u,
+    0x8408u, 0x9489u, 0xA50Au, 0xB58Bu, 0xC60Cu, 0xD68Du, 0xE70Eu, 0xF78Fu
+};
 __attribute__((noinline))
 static uint16_t crcByte(uint16_t c,uint8_t v){
     c^=v;
-    for(uint8_t i=0;i<8u;i++) c=(c&1u)?(uint16_t)((c>>1)^0x8408u):(uint16_t)(c>>1);
+    c=(uint16_t)((c>>4)^crcNib[c&0x0Fu]);
+    c=(uint16_t)((c>>4)^crcNib[c&0x0Fu]);
     return c;
 }
 
@@ -515,13 +668,28 @@ static uint16_t crc16(const uint8_t *f,uint16_t n){
     return (uint16_t)~c;
 }
 
+/* Append the FCS to a staged TX frame as soon as it is queued. The transmit
+ * bit loop runs off an absolute SysTick schedule and must not spend a bit
+ * period computing it between the preamble flags and the first data bit. */
+static void sealTxFrame(uint8_t s,uint16_t len){
+    uint16_t n=(uint16_t)(len-1u);          /* KISS command byte excluded */
+    uint8_t *f=slotBuf(s)+1;
+    uint16_t c=crc16(f,n);
+    f[n]=(uint8_t)c; f[n+1u]=(uint8_t)(c>>8);
+}
+
 static void draw(void);
 static void axAddr(const uint8_t *a,char *o);
 static void noteFrame(const uint8_t *f,uint16_t n,bool rx);
 
+static uint8_t *txFrame(uint8_t s,uint16_t *n){
+    *n=(uint16_t)(slotLen(s)-1u);
+    return slotBuf(s)+1;                      /* after the KISS command byte */
+}
+
 static void dropHead(void){
     uint8_t s=g.txq[g.txHead];
-    g.txHead=(uint8_t)((g.txHead+1u)&(FRAME_POOL-1u));
+    g.txHead=qnext(g.txHead);
     g.txn--;
     freeSlot(s);
     g.txReady=(g.txn>0u);
@@ -539,13 +707,15 @@ static void transmitIl2p(void){
         return;
     }
     uint8_t s=g.txq[g.txHead];
-    uint8_t *f=g.pool[s].buf+1;
-    uint16_t n=(uint16_t)(g.pool[s].len-1u);
+    uint16_t n;
+    uint8_t *f=txFrame(s,&n);
     uint16_t e=il2p_encode(f,n,1,g.iout,sizeof g.iout);
     if(!e){ dropHead(); return; }
 
     g.txReady=false;
     g.sending=true;
+    g.nTx++;
+    noteFrame(f,n,false);
     draw();
     A->tx_set_params();
     A->bk_write(REG_51,0);                    /* no CTCSS/DCS under the data */
@@ -557,20 +727,19 @@ static void transmitIl2p(void){
     g.next=CYC_PER_BIT;
     for(uint8_t i=0;i<g.txFlags;i++) sendByteRaw(0x55);
     for(;;){
-        g.nTx++;
-        noteFrame(f,n,false);
         for(uint16_t i=0;i<e;i++) sendByteRaw(g.iout[i]);
-        g.txHead=(uint8_t)((g.txHead+1u)&(FRAME_POOL-1u));
+        g.txHead=qnext(g.txHead);
         g.txn--;
         freeSlot(s);
         g.txReady=(g.txn>0u);
         kissPoll();
         if(g.txn==0u) break;
         s=g.txq[g.txHead];
-        f=g.pool[s].buf+1;
-        n=(uint16_t)(g.pool[s].len-1u);
+        f=txFrame(s,&n);
         e=il2p_encode(f,n,1,g.iout,sizeof g.iout);
         if(!e){ dropHead(); break; }
+        g.nTx++;
+        noteFrame(f,n,false);
         sendByteRaw(0x55);
     }
     for(uint8_t i=0;i<g.tail;i++) sendByteRaw(0x55);
@@ -595,7 +764,7 @@ static void transmit(void){
     if(st){                                   /* TX not allowed right now */
         if(st==1){                            /* VFO/modulation lock: drop the head */
             uint8_t s=g.txq[g.txHead];
-            g.txHead=(uint8_t)((g.txHead+1u)&(FRAME_POOL-1u));
+            g.txHead=qnext(g.txHead);
             g.txn--;
             freeSlot(s);
             g.txReady=(g.txn>0u);
@@ -607,10 +776,12 @@ static void transmit(void){
         return;
     }
     uint8_t s=g.txq[g.txHead];
-    uint8_t *f=g.pool[s].buf+1;               /* after the KISS command byte */
-    uint16_t n=(uint16_t)(g.pool[s].len-1u);
+    uint16_t n;
+    uint8_t *f=txFrame(s,&n);
     g.txReady=false;
     g.sending=true;
+    g.nTx++;
+    noteFrame(f,n,false);
     draw();
     A->tx_set_params();
     A->bk_write(REG_51,0);                    /* no CTCSS/DCS under the AFSK */
@@ -622,22 +793,19 @@ static void transmit(void){
     g.next=CYC_PER_BIT;
     for(uint8_t i=0;i<g.txFlags;i++) sendByte(0x7E,false);
     for(;;){
-        g.nTx++;
-        noteFrame(f,n,false);
-        uint16_t c2=crc16(f,n);
-        f[n]=(uint8_t)c2; f[n+1u]=(uint8_t)(c2>>8);
         g.ones=0;
         for(uint16_t i=0;i<n+2u;i++) sendByte(f[i],true);
         /* retire the frame and stage the next part of the burst */
-        g.txHead=(uint8_t)((g.txHead+1u)&(FRAME_POOL-1u));
+        g.txHead=qnext(g.txHead);
         g.txn--;
         freeSlot(s);
         g.txReady=(g.txn>0u);
         kissPoll();
         if(g.txn==0u) break;
         s=g.txq[g.txHead];
-        f=g.pool[s].buf+1;
-        n=(uint16_t)(g.pool[s].len-1u);
+        f=txFrame(s,&n);
+        g.nTx++;
+        noteFrame(f,n,false);
         for(uint8_t i=0;i<g.txFlags;i++) sendByte(0x7E,false);
     }
     for(uint8_t i=0;i<g.tail;i++) sendByte(0x7E,false);
@@ -714,14 +882,13 @@ static void acceptFrame(const uint8_t *f,uint16_t n,uint16_t key){
         g.nRx++;
         noteFrame(f,n,true);
         g.rssi=A->rssi_dbm();
-        uint8_t slot=allocSlot();
+        uint8_t slot=allocRxSlot(n);
         if(slot!=0xFFu){
-            frame_t *p=&g.pool[slot];
             g.rxq[g.rxTail]=slot;
-            g.rxTail=(uint8_t)((g.rxTail+1u)&(FRAME_POOL-1u));
+            g.rxTail=qnext(g.rxTail);
             g.rxn++;
-            memcpy(p->buf,f,n);
-            p->len=n;
+            setSlotLen(slot,n);
+            memcpy(slotBuf(slot),f,n);
         } else g.nLost++;
         g.dupLen=n; g.dupKey=key;
     }
@@ -746,13 +913,18 @@ static void hdlcBit(sl_t *m,uint8_t b){
     if(m->bits<255u) m->bits++;
     m->sr=(uint8_t)((m->sr>>1)|(b<<7));
     if(m->sr==0x7Eu){
-        bool ok = m->inframe && m->n>=FRAME_MIN && m->crc==FCS_GOOD;
+        bool fcsok = m->inframe && m->n>=FRAME_MIN && m->crc==FCS_GOOD;
+        bool ok = fcsok;
         if(ok){
             uint16_t e=13;
             while(!(m->buf[e]&1u) && e+7u<m->n-2u) e+=7;
             ok=(m->buf[e]&1u) && e+1u<m->n-2u;
         }
-        m->pre = m->bits==8u;
+        /* Repeated flags are a preamble; a CRC-valid frame just ended with
+         * this flag. Both hold DCD briefly so a single inter-frame flag
+         * between back-to-back frames cannot let housekeeping land in the
+         * next frame's first byte. Random noise flags alone don't hold it. */
+        m->pre = (uint8_t)((m->bits==8u) || fcsok);
         m->bits=0;
         if(ok) accept(m);
         m->inframe=1; m->hdr=1; m->n=0; m->crc=0xFFFFu;
@@ -779,6 +951,11 @@ static void hdlcBit(sl_t *m,uint8_t b){
 
 static bool busy(const sl_t *m){
     if(g.il2p) return m->il.state!=0u;
+    /* A flag opens a possible frame or preamble. Some stations put only one
+     * flag between back-to-back frames; keep DCD asserted for the 24-bit
+     * preamble/start window so housekeeping cannot land in that gap. Require
+     * the address header to have matched before treating the rest as a frame,
+     * so random noise does not block TX/UI for long. */
     return (m->pre && m->bits<PRE_BITS) || (m->inframe && m->n && m->hdr);
 }
 
@@ -954,8 +1131,8 @@ static void listen(void){
     clkStart();
     g.tBusy=A->ticks_ms();
     uint32_t next=0;
-    uint16_t cnt=0, rxCnt=0;
-    uint8_t busyFor=0, ser=0;
+    uint16_t cnt=0;
+    uint8_t ser=0;
     g.redraw=true;
     while(!g.quit){
         waitCyc(next);
@@ -963,19 +1140,23 @@ static void listen(void){
         int32_t a,b;
         front(&d,adcRead(),&a,&b);
         for(uint8_t k=0;k<NSL;k++) slice(&sl[k],a,b);
-        if(++ser>=SERIAL_EVERY){ ser=0; kissPoll(); }
-        if(++rxCnt>=RX_DRAIN_SAMPLES){
-            rxCnt=0;
-            if(g.rxn) drainRx();
+        if(++ser>=SERIAL_EVERY){
+            ser=0;
+            kissPoll();
+            rxPump();                   /* non-blocking KISS output to host */
         }
         if(++cnt<g.houseEvery) continue;
         cnt=0;
         bool bz=false;
         for(uint8_t k=0;k<NSL;k++) bz|=busy(&sl[k]);
-        if(bz){ g.tBusy=A->ticks_ms(); }
-        if(bz && ++busyFor<g.busyMax) continue;
-        busyFor=0;
-        house(bz);
+        if(bz){
+            /* Never run blocking housekeeping (key scan, LCD blit) while a
+             * carrier is being received: it skips ADC samples and corrupts
+             * back-to-back frames. UI/key service resumes in the gap. */
+            g.tBusy=A->ticks_ms();
+            continue;
+        }
+        house(false);
         if(g.reinit){                   /* drop the slicer state carried over from
                                          * before our own transmission, or the
                                          * first downlink frame after keyup is
@@ -996,9 +1177,11 @@ void app_main(const app_api_t *api){
      * resident, so reset its state here. Without this, g.quit stays true from
      * the previous EXIT and the next launch's listen() returns immediately. */
     memset(&g, 0, sizeof g);
-    if (!s_work || s_work_size < NSL * FRAME_MAX)
+    if (!s_work || s_work_size < NSL * FRAME_MAX + SMALL_WORK_BYTES)
         return;                    /* resident TNC always supplies the workspace */
-    g.A=api; g.pool=pool; g.txSlot=0xFFu;
+    g.A=api; g.pool=pool;
+    g.small=(small_frame_t *)(s_work + NSL * FRAME_MAX);
+    g.txSlot=0xFFu;
     g.txFlags=TXDELAY_DEF; g.tail=TAIL_DEF; g.persist=P_DEF;
     g.houseEvery=SLOT_DEF*96u;  /* 50 ms between housekeeping slots */
     g.busyMax=300u/SLOT_DEF;    /* ~3 s busy before forcing a slot */
@@ -1021,6 +1204,8 @@ void app_main(const app_api_t *api){
 
     listen();
 
+    if(g.outActive || g.outBusy) api->serial_write(APP_SERIAL_USB,NULL,0);
+    g.outActive=false; g.outBusy=false; g.rxn=0;
     DAC_CR=savedDac; DAC_DHR12R1=savedDhr; RCC_APBENR1=savedRcc; GPIOA_MODER=savedModer;
     api->set_af(APP_AF_MUTE);
     api->audio_path(false);

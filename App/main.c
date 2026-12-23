@@ -103,6 +103,7 @@ void Main(void)
 #endif
 #ifdef ENABLE_USB
     VCP_Init();
+    SYSTEM_InitUsbClockTrim();
 #endif
 
     // Not implementing authentic device checks
