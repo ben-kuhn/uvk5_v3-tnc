@@ -199,6 +199,7 @@ typedef struct {
     uint8_t  sr, ones, byte, nb;
     uint8_t  inframe, hdr;
     uint8_t  bits;
+    uint8_t  ilAlt, ilHold;            /* IL2P preamble DCD / inter-frame hold */
     bool     pre;
     uint8_t *buf;                      /* borrowed workspace; see tnc_set_work_buffer */
     il2p_rx_t il;                      /* IL2P hunt/collect state */
@@ -216,6 +217,7 @@ static struct {
     uint8_t  fullduplex;               /* KISS 5: nonzero = TX without CSMA       */
     bool     quit, host, txReady, kIn, kEsc, redraw, sending, reinit, rxOnly;
     bool     usbTxBusy;                /* USB IN endpoint has a chunk in flight    */
+    bool     ilDone;                   /* the last slice decoded an IL2P frame      */
     bool     il2p;                     /* on-air framing: IL2P instead of AX.25/HDLC */
     bool     outActive, outBusy, outFinal;
     uint8_t  outPhase;                 /* 0 start, 1 data, 2 tail, 3 done         */
@@ -740,7 +742,11 @@ static void transmitIl2p(void){
         if(!e){ dropHead(); break; }
         g.nTx++;
         noteFrame(f,n,false);
-        sendByteRaw(0x55);
+        /* Encoding ran outside the bit schedule; the previous frame is done.
+         * Start the next frame's one-byte preamble on a fresh bit boundary,
+         * like Dire Wolf's per-frame 0x55 before the sync word. */
+        g.next=clkCyc()+CYC_PER_BIT;
+        sendByteRaw(0x55);          /* one preamble byte per IL2P frame */
     }
     for(uint8_t i=0;i<g.tail;i++) sendByteRaw(0x55);
     waitCyc(g.next);
@@ -950,7 +956,9 @@ static void hdlcBit(sl_t *m,uint8_t b){
 }
 
 static bool busy(const sl_t *m){
-    if(g.il2p) return m->il.state!=0u;
+    /* IL2P has no HDLC flags: assert DCD from a 0x55 preamble run and hold it
+     * across the sync/start and immediately following back-to-back frames. */
+    if(g.il2p) return m->il.state!=0u || m->ilHold!=0u;
     /* A flag opens a possible frame or preamble. Some stations put only one
      * flag between back-to-back frames; keep DCD asserted for the 24-bit
      * preamble/start window so housekeeping cannot land in that gap. Require
@@ -999,9 +1007,17 @@ static void slice(sl_t *m,int32_t a,int32_t b){
         m->phase-=65536;
         uint8_t lv=d>0;
         if(g.il2p){
+            if(lv!=m->last){
+                if(m->ilAlt<255u) m->ilAlt++;
+            } else m->ilAlt=0;
+            if(m->ilAlt>=16u) m->ilHold=64u;
+            else if(m->ilHold) m->ilHold--;
             uint16_t olen;
-            if(il2p_rx_bit(&m->il,lv,m->buf,FRAME_MAX,g.iout,FRAME_MAX,&olen))
+            if(il2p_rx_bit(&m->il,lv,m->buf,FRAME_MAX,g.iout,FRAME_MAX,&olen)){
                 acceptFrame(g.iout,olen,crc16(g.iout,olen));
+                m->ilHold=64u;              /* keep DCD across a back-to-back sync */
+                g.ilDone=true;
+            }
         } else hdlcBit(m,lv==m->last);
         m->last=lv;
     }
@@ -1139,11 +1155,37 @@ static void listen(void){
         next+=CYC_PER_SAMPLE;
         int32_t a,b;
         front(&d,adcRead(),&a,&b);
-        for(uint8_t k=0;k<NSL;k++) slice(&sl[k],a,b);
+        bool ilGot=false;
+        for(uint8_t k=0;k<NSL;k++){
+            g.ilDone=false;
+            slice(&sl[k],a,b);
+            if(g.ilDone){
+                g.ilDone=false;
+                /* One IL2P decoder is enough: drop the same frame already
+                 * in progress on the other slicers so their Reed-Solomon
+                 * pass does not overrun the following frame's sync. */
+                for(uint8_t j=0;j<NSL;j++) if(j!=k){
+                    il2p_rx_reset(&sl[j].il);
+                    sl[j].ilAlt=0; sl[j].ilHold=0;
+                }
+                ilGot=true;
+            }
+        }
         if(++ser>=SERIAL_EVERY){
             ser=0;
             kissPoll();
             rxPump();                   /* non-blocking KISS output to host */
+        }
+        /* IL2P Reed-Solomon decode can overrun a sample period. Do not try
+         * to catch up by sampling the ADC faster than real time (that feeds
+         * repeated samples into the slicer and corrupts the following
+         * frame's preamble/sync); after a decode that fell behind, skip the
+         * missed audio interval and resume on a fresh sample schedule. Only
+         * do this after a decode: ordinary looping jitter must be caught up
+         * normally so the 9.6 kHz sampling clock never slows down. */
+        if(ilGot){
+            uint32_t now=clkCyc();
+            if((int32_t)(now-next)>0) next=now+CYC_PER_SAMPLE;
         }
         if(++cnt<g.houseEvery) continue;
         cnt=0;

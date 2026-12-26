@@ -61,10 +61,12 @@ static const uint8_t gf_log[256] = {
     0x4f, 0xae, 0xd5, 0xe9, 0xe6, 0xe7, 0xad, 0xe8, 0x74, 0xd6, 0xf4, 0xea, 0xa8, 0x50, 0x58, 0xaf,
 };
 
-static uint8_t gf_mul(uint8_t a, uint8_t b){
+static inline __attribute__((always_inline))
+uint8_t gf_mul(uint8_t a, uint8_t b){
     return (a && b) ? gf_exp[(uint16_t)gf_log[a] + gf_log[b]] : 0;
 }
-static uint8_t gf_inv(uint8_t a){ return gf_exp[255u - gf_log[a]]; }
+static inline __attribute__((always_inline))
+uint8_t gf_inv(uint8_t a){ return gf_exp[255u - gf_log[a]]; }
 
 /* ---- Reed-Solomon, first root zero, systematic (data then parity) ---- */
 static void rs_gen(uint8_t *g, uint8_t nsym){
