@@ -57,6 +57,11 @@ typedef struct {
     uint8_t  hdr_out;       /* AX.25 header bytes in front of the payload     */
     uint8_t  hdr[IL2P_HDR_LEN];
     uint8_t  nblocks, bsmall, blarge, nlarge, nsmall, npar;
+    uint8_t  syn[16];       /* running syndromes for the current payload block */
+    uint16_t blkrem;        /* bytes remaining in the current payload block    */
+    uint8_t  blk_idx, blk_total;
+    uint8_t  blk_bad;       /* bit i: payload block i had nonzero syndromes */
+    bool     payload_clean; /* every completed payload block had zero syndromes */
 } il2p_rx_t;
 
 void il2p_rx_reset(il2p_rx_t *r);

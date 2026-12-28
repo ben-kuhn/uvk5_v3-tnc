@@ -801,12 +801,17 @@ static void transmit(void){
     for(;;){
         g.ones=0;
         for(uint16_t i=0;i<n+2u;i++) sendByte(f[i],true);
+        /* Close the frame immediately, before USB staging or CRC work can
+         * delay the bit schedule; otherwise the next flags are compressed
+         * and the receiver appends garbage to this frame. */
+        sendByte(0x7E,false);
         /* retire the frame and stage the next part of the burst */
         g.txHead=qnext(g.txHead);
         g.txn--;
         freeSlot(s);
         g.txReady=(g.txn>0u);
         kissPoll();
+        g.next=clkCyc()+CYC_PER_BIT;
         if(g.txn==0u) break;
         s=g.txq[g.txHead];
         f=txFrame(s,&n);
@@ -814,7 +819,7 @@ static void transmit(void){
         noteFrame(f,n,false);
         for(uint8_t i=0;i<g.txFlags;i++) sendByte(0x7E,false);
     }
-    for(uint8_t i=0;i<g.tail;i++) sendByte(0x7E,false);
+    for(uint8_t i=1;i<g.tail;i++) sendByte(0x7E,false);
     waitCyc(g.next);
     IRQ_ON();
     A->tx_mute(true);
@@ -1176,16 +1181,25 @@ static void listen(void){
             kissPoll();
             rxPump();                   /* non-blocking KISS output to host */
         }
-        /* IL2P Reed-Solomon decode can overrun a sample period. Do not try
-         * to catch up by sampling the ADC faster than real time (that feeds
-         * repeated samples into the slicer and corrupts the following
-         * frame's preamble/sync); after a decode that fell behind, skip the
-         * missed audio interval and resume on a fresh sample schedule. Only
-         * do this after a decode: ordinary looping jitter must be caught up
-         * normally so the 9.6 kHz sampling clock never slows down. */
+        /* IL2P Reed-Solomon work can overrun a sample period. Do not catch
+         * up by sampling the ADC faster than real time (that feeds repeated
+         * samples into the slicer and corrupts the following frame). Resume
+         * at the current audio time and advance each DPLL by the elapsed
+         * interval; ordinary jitter still catches up normally so the 9.6 kHz
+         * sampling clock never slows down. */
         if(ilGot){
             uint32_t now=clkCyc();
-            if((int32_t)(now-next)>0) next=now+CYC_PER_SAMPLE;
+            int32_t late=(int32_t)(now-next);
+            if(late>0){
+                /* Resume sampling at the current audio time, and advance
+                 * each DPLL by the real time that passed during decode so
+                 * bit phase stays aligned across the gap. */
+                uint32_t elapsed=(uint32_t)late+CYC_PER_SAMPLE;
+                uint32_t adv=(uint32_t)(((uint64_t)elapsed*PLL_STEP)/CYC_PER_SAMPLE);
+                for(uint8_t k=0;k<NSL;k++)
+                    sl[k].phase=(sl[k].phase+(int32_t)adv)&0xFFFF;
+                next=now;
+            }
         }
         if(++cnt<g.houseEvery) continue;
         cnt=0;
