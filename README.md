@@ -28,6 +28,11 @@ Flashing custom firmware is at your own risk.
   information (two addresses, modulo-8); type 0 carries a whole AX.25 frame up
   to 1,023 bytes. A 1,024-byte information field is one byte beyond IL2P's
   10-bit payload length and is not representable.
+- **FX.25 FEC.** All eleven standard correlation tags and 16/32/64-byte
+  Reed-Solomon check blocks are decoded; transmitting uses Dire Wolf's
+  automatic tag preference and falls back to plain AX.25 when a frame is too
+  large for one FX.25 block. Plain AX.25 frames are still received in FX.25
+  mode.
 - **10 KB file transfers verified both ways** over RF against a BPQ BBS running
   Direwolf (`MAXFRAME=3`, PACLEN 128), byte-for-byte. The host test suite also
   covers 63-frame gapped bursts, a continuous keyed 7-frame window burst,
@@ -104,7 +109,8 @@ python3 tools/serialtool/cli.py flash --port /dev/ttyACM0 f4hwn.tnc.bin
 Start it with **F+7**. The screen shows the TX / RX-only / USB state, RX and TX
 frame counters, the connected (or last worked) station with RSSI, the drop
 counter, the VFO frequency, and USB events. Keys: `1` speaker, `2` send a test
-frame over USB (no RF), `3` RX-only, `EXIT` quits.
+frame over USB (no RF), `3` RX-only, `4` framing mode (AX.25 → FX.25 → IL2P),
+`EXIT` quits.
 
 Point your KISS host at the radio's USB serial port (for example
 `/dev/ttyACM0`). The port is a USB CDC link; the modem runs 1200 baud on the

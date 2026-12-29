@@ -166,6 +166,7 @@ enable_feature(ENABLE_KISSTNC
     app/tnc_assets.c
     apps/kisstnc/kisstnc_app.c
     apps/kisstnc/il2p.c
+    apps/kisstnc/fx25.c
 )
 if(ENABLE_KISSTNC)
     target_compile_definitions(App INTERFACE FIRMWARE_BUILD)

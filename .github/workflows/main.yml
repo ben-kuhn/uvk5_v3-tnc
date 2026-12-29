@@ -58,6 +58,13 @@ jobs:
           -o /tmp/il2p_test
         /tmp/il2p_test
 
+    - name: FX.25 codec test
+      run: |
+        gcc -std=c99 -Wall -Wextra -I App/apps/kisstnc \
+          App/apps/kisstnc/fx25.c App/apps/kisstnc/test/fx25_test.c \
+          -o /tmp/fx25_test
+        /tmp/fx25_test
+
     - name: Compile firmware
       run: |
         export PATH="$HOME/arm-gnu-toolchain-${ARM_GCC_VERSION}-x86_64-arm-none-eabi/bin:$PATH"

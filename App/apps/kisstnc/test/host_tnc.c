@@ -39,7 +39,7 @@ static uint8_t s_ctl(uint8_t port, uint32_t baud){
     uint8_t st = APP_SERIAL_OK | APP_SERIAL_HOST | sevt; sevt = 0; return st;
 }
 static int key2;                             /* press key 2 once, at 0.5 s */
-static int il2p_mode;                        /* IL2P=1: load IL2P cfg */
+static int mode_byte;                        /* IL2P=1 / FX25=1: load cfg mode */
 static const char *callsign = "N0CALL";
 static uint8_t key(void){
     if(key2 && iadc >= 4800u && iadc < 5400u) return APP_KEY_2;
@@ -60,7 +60,7 @@ static uint16_t aread(uint16_t off, void *buf, uint16_t len){
 }
 static void cfgl(uint8_t *b, uint8_t n){
     memset(b, 0xFF, n);
-    if(il2p_mode && n >= 3){ b[0]=0; b[1]=0xA5; b[2]=1; } /* CFG_MAGIC */
+    if(mode_byte >= 0 && n >= 3){ b[0]=0; b[1]=0xA5; b[2]=(uint8_t)mode_byte; } /* CFG_MAGIC */
 }
 static void cfgs(const uint8_t *b, uint8_t n){ (void)b; (void)n; }
 static void call(char *b, uint8_t n){ (void)n; strcpy(b, callsign); }
@@ -82,7 +82,8 @@ int main(int argc, char **argv){
     hin = slurp(argv[3], &nhin);
     if(argc > 4){ key2 = 1; callsign = argv[4]; }   /* key 2 test frame, this callsign */
     if(getenv("FAILW")) failw = atoi(getenv("FAILW"));
-    if(getenv("IL2P")) il2p_mode = 1;
+    if(getenv("IL2P")) mode_byte = 1;
+    if(getenv("FX25")) mode_byte = 2;
     static uint8_t work[4096];
     static app_api_t api;
     tnc_set_work_buffer(work, sizeof work);

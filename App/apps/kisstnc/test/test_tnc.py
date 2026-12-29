@@ -40,14 +40,44 @@ shutil.copy(os.path.join(HERE, 'host_hw.h'), tmp)
 shutil.copy(os.path.join(APP, 'kisstnc_app.h'), tmp)
 shutil.copy(os.path.join(APP, 'il2p.h'), tmp)
 shutil.copy(os.path.join(APP, 'il2p.c'), tmp)
+shutil.copy(os.path.join(APP, 'fx25.c'), tmp)
+shutil.copy(os.path.join(APP, 'fx25.h'), tmp)
 h = open(os.path.join(HERE, 'host_tnc.c')).read().replace('"../../app_api.h"', '"%s"' % api_h)
 open(os.path.join(tmp, 'host_tnc.c'), 'w').write(h)
 cc = shutil.which('clang') or shutil.which('gcc')
 exe = os.path.join(tmp, 'tnc')
 subprocess.run([cc, '-O2', '-Wall', '-Wno-unused-function', '-I', tmp, '-o', exe,
-                os.path.join(tmp, 'host_tnc.c'), os.path.join(tmp, 'il2p.c')], check=True)
+                os.path.join(tmp, 'host_tnc.c'), os.path.join(tmp, 'il2p.c'),
+                os.path.join(tmp, 'fx25.c')], check=True)
+fx25_ref_c = os.path.join(tmp, 'fx25_ref.c')
+open(fx25_ref_c, 'w').write(r"""#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include "fx25.h"
+int main(int argc, char **argv){
+    uint8_t f[1200], out[1200];
+    int n = 0;
+    for(int i = 1; i < argc; i++){
+        char *e; long v = strtol(argv[i], &e, 16);
+        if(e == argv[i] || n >= (int)sizeof f) return 2;
+        f[n++] = (uint8_t)v;
+    }
+    int el = fx25_encode(f, (uint16_t)n, out, sizeof out);
+    if(el <= 0) return 1;
+    for(int i = 0; i < el; i++) printf("%02x", out[i]);
+    printf("\n");
+    return 0;
+}
+""")
+fx25_ref = os.path.join(tmp, 'fx25_ref')
+subprocess.run([cc, '-O2', '-Wall', '-I', tmp, '-o', fx25_ref, fx25_ref_c,
+                os.path.join(tmp, 'fx25.c')], check=True)
+def fx25_encode_ref(frame_with_fcs):
+    out = subprocess.run([fx25_ref] + ['%02x' % b for b in frame_with_fcs],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    return bytes.fromhex(out)
 
-def run_tnc(adc, host=b'', key2_call=None, failw=None, il2p=False):
+def run_tnc(adc, host=b'', key2_call=None, failw=None, il2p=False, fx25=False):
     a = os.path.join(tmp, 'adc.bin'); hb = os.path.join(tmp, 'host.bin')
     open(a, 'wb').write(struct.pack('<%dH' % len(adc), *adc))
     open(hb, 'wb').write(host)
@@ -55,6 +85,7 @@ def run_tnc(adc, host=b'', key2_call=None, failw=None, il2p=False):
     env = dict(os.environ)
     if failw: env['FAILW'] = str(failw)
     if il2p: env['IL2P'] = '1'
+    if fx25: env['FX25'] = '1'
     out = subprocess.run(args, env=env,
                          capture_output=True, text=True, check=True).stdout.splitlines()
     blob = b''.join(bytes(int(x, 16) for x in l.split()[1:]) for l in out if l.startswith('OUT'))
@@ -167,6 +198,22 @@ got, _, _ = run_tnc(adc, host)
 check('RX short frame while two large TX frames fill the pool',
       got == [short_rx[:-2]], 'got %s' % [g[:8].hex() for g in got])
 
+# A queued TX burst must not consume the slots needed to receive: fill all six
+# small TX slots and the one large TX slot, then receive a large frame.  With
+# both pools shared without reservation, a retry train of SREJs fills every
+# slot, incoming I-frames are dropped, and the link live-locks.
+tx_small = [build('N0CALL-7', dst='APDR16', info=('s%d ' % i) + 'x' * 20)
+            for i in range(6)]
+tx_large1 = build('N0CALL-7', dst='APDR16', info='Q' * 200)
+tx_large2 = build('N0CALL-7', dst='APDR16', info='R' * 200)
+large_rx = build('N0CALL-7', dst='APDR16', info='Z' * 200)
+host = b''.join(kiss(f[:-2]) for f in tx_small + [tx_large1, tx_large2])
+adc = channel(sine_wave(large_rx), 'std', 0, 0, 0, 13, gap_ms=0)[900:]
+adc += [2048] * 1200
+got, _, _ = run_tnc(adc, host)
+check('RX large frame while TX queues fill every unreserved slot',
+      got == [large_rx[:-2]], 'got %s' % [g[:8].hex() for g in got])
+
 # A 1 KiB information frame with the full ten-address path exercises the
 # borrowed slicer workspace and the 2 x 1,124-byte frame pool.
 big1k = build('N0CALL-7', dst='APDR16',
@@ -227,9 +274,9 @@ def hdlc_decode(bits):
             cur.append(byte); byte, nb = 0, 0
     return frames, nflags_lead
 
-def tx_case(host_bytes, idle_s=2.0):
+def tx_case(host_bytes, idle_s=2.0, fx25=False):
     adc = [2048] * int(9600 * idle_s)
-    got, tones, tx = run_tnc(adc, host_bytes)
+    got, tones, tx = run_tnc(adc, host_bytes, fx25=fx25)
     starts = tx[0::2]
     t0 = starts[0] if starts else 0
     # the first write (mark, before the clock starts) is not a bit
@@ -353,6 +400,127 @@ adc = [2048] * int(9600 * 20.0)
 got, tones, tx = run_tnc(adc, host, il2p=True)
 check('IL2P mid-burst encode failure: following frame still keys',
       len(tx) == 4, 'tx events %d' % len(tx))
+
+# ---- FX.25 mode: TX encoding, RX, error correction, fallbacks ----------------
+FLAG_BITS = [(0x7E >> i) & 1 for i in range(8)]
+def bits_of(data):
+    return [(b >> i) & 1 for b in data for i in range(8)]
+def tx_byte_stream(tones, tx_pair):
+    t_start = tones[0][0]
+    changes = {(t - t_start) // CYC_PER_BIT - 1 for t, _ in tones[1:]}
+    nbits = (tx_pair[1] - t_start) // CYC_PER_BIT
+    bits = [0 if k in changes else 1 for k in range(nbits)]
+    out = []
+    for i in range(0, len(bits) - 7, 8):
+        v = 0
+        for j in range(8): v |= bits[i + j] << j
+        out.append(v)
+    return out
+
+def fx_i_frame(src, dst, info):
+    f = addr(dst) + addr(src, last=True) + b'\x00\x00' + b'\xf0' + info
+    fcs = crc16(f)
+    return f + bytes([fcs & 0xFF, fcs >> 8])
+
+fx_frame = fx_i_frame('N0CALL-7', 'APDR16', b'FX.25 host test')
+fx_body = fx_frame[:-2]
+fx_enc = fx25_encode_ref(fx_frame)
+got, tones, tx, _ = tx_case(kiss(fx_body), fx25=True)
+check('FX.25 TX keyed once, released once', len(tx) == 2)
+if len(tx) == 2:
+    stream = tx_byte_stream(tones, tx)
+    check('FX.25 TX flags then encoded block',
+          stream[:40] == [0x7E] * 40 and stream[40:40 + len(fx_enc)] == list(fx_enc),
+          'lead %s encmatch %s' % (stream[:4], stream[40:44] == list(fx_enc[:4])))
+
+fx_bits = FLAG_BITS * 40 + bits_of(fx_enc) + FLAG_BITS * 3
+adc = channel(sine_bits(fx_bits), 'std', 0, 0, 0, 21)
+got, _, _ = run_tnc(adc, fx25=True)
+check('FX.25 RX decoded frame', got == [fx_body], 'got %d frames' % len(got))
+
+# Six corrupted parity bytes are still within 16-byte RS correction range.
+bad_enc = bytearray(fx_enc)
+for i in range(6): bad_enc[-1 - i] ^= 0x01
+fx_bad_bits = FLAG_BITS * 40 + bits_of(bad_enc) + FLAG_BITS * 3
+adc = channel(sine_bits(fx_bad_bits), 'std', 0, 0, 0, 22)
+got, _, _ = run_tnc(adc, fx25=True)
+check('FX.25 RX corrects six symbol errors', got == [fx_body],
+      'got %d frames' % len(got))
+
+# Two different FX.25 tags back-to-back in one carrier.
+fx2 = build('N0CALL-7', dst='APDR16', info='B' * 90)
+fx2_body = fx2[:-2]
+fx2_enc = fx25_encode_ref(fx2)
+both_bits = (FLAG_BITS * 40 + bits_of(fx_enc) + bits_of(fx2_enc) +
+             FLAG_BITS * 3)
+adc = channel(sine_bits(both_bits), 'std', 0, 0, 0, 23)
+got, _, _ = run_tnc(adc, fx25=True)
+check('FX.25 RX back-to-back mixed tags', got == [fx_body, fx2_body],
+      'got %d frames' % len(got))
+
+# An error-corrected block must not delay the tag detector past the next
+# frame's correlation tag: the following back-to-back frame must still decode.
+fx_err_bits = (FLAG_BITS * 40 + bits_of(bad_enc) + bits_of(fx2_enc) +
+               FLAG_BITS * 3)
+adc = channel(sine_bits(fx_err_bits), 'std', 0, 0, 0, 25)
+got, _, _ = run_tnc(adc, fx25=True)
+check('FX.25 RX back-to-back after a corrected frame',
+      got == [fx_body, fx2_body], 'got %d frames' % len(got))
+
+# Plain AX.25 is still decoded while the modem is in FX.25 mode.
+plain = build('N0CALL-7', dst='APDR16', info='plain in FX.25 mode')
+adc = channel(sine_wave(plain), 'std', 0, 0, 0, 24)
+got, _, _ = run_tnc(adc, fx25=True)
+check('FX.25 RX plain AX.25 fallback', got == [plain[:-2]],
+      'got %d frames' % len(got))
+
+# A frame too large for one FX.25 block is sent as ordinary AX.25.
+big = fx_i_frame('N0CALL-7', 'APDR16', b'z' * 300)
+got, tones, tx, _ = tx_case(kiss(big[:-2]), idle_s=20.0, fx25=True)
+if len(tx) == 2:
+    t_start = tones[0][0]
+    changes = {(t - t_start) // CYC_PER_BIT - 1 for t, _ in tones[1:]}
+    nbits = (tx[1] - t_start) // CYC_PER_BIT
+    frames, _ = hdlc_decode([0 if k in changes else 1 for k in range(nbits)])
+    check('FX.25 TX oversized frame falls back to plain AX.25', frames == [big],
+          'got %d frames' % len(frames))
+else:
+    check('FX.25 TX oversized frame falls back to plain AX.25', False, 'did not key')
+
+# Five queued frames exceed the three-frame FX.25 keyup cap: two keyups, all
+# five blocks sent in order, nothing dropped.
+five = [fx_i_frame('N0CALL-7', 'APDR16', (('F%d ' % i) + 'q' * 8).encode()) for i in range(5)]
+host = b''.join(kiss(f[:-2]) for f in five)
+got, tones, tx = run_tnc([2048] * int(9600 * 25), host, fx25=True)
+streams = []
+for k in range(0, len(tx), 2):
+    ts, te = tx[k], tx[k + 1]
+    ev = [(t, v) for t, v in tones if ts <= t <= te]
+    if not ev:
+        streams.append([]); continue
+    t0 = ev[0][0]
+    ch = {(t - t0) // CYC_PER_BIT - 1 for t, _ in ev[1:]}
+    nbits = (te - t0) // CYC_PER_BIT
+    bits = [0 if j in ch else 1 for j in range(nbits)]
+    st = []
+    for j in range(0, len(bits) - 7, 8):
+        v = 0
+        for i in range(8): v |= bits[j + i] << i
+        st.append(v)
+    streams.append(st)
+which = []
+for f in five:
+    e = list(fx25_encode_ref(f))
+    found = None
+    for si, st in enumerate(streams):
+        if any(st[j:j + len(e)] == e for j in range(max(0, len(st) - len(e) + 1))):
+            found = si; break
+    which.append(found)
+check('FX.25 5-frame burst: 3+2 keyups, all encoded in order',
+      len(tx) == 4 and which == [0, 0, 0, 1, 1], 'tx=%d which=%s' % (len(tx), which))
+gap_cyc = tx[2] - tx[1] if len(tx) == 4 else 0
+check('FX.25 5-frame burst: turnaround hold before second keyup',
+      gap_cyc >= 480 * 48000, 'gap=%d cycles (%.0f ms)' % (gap_cyc, gap_cyc / 48000.0))
 
 # ---- key 2: test frame to the host ---------------------------------------------
 def addr7(call, last):
